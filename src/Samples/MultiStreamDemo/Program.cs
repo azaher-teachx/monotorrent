@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Collections.Immutable;
 using System.IO;
 using System.Linq;
 using System.Net;
@@ -8,6 +9,7 @@ using System.Threading.Tasks;
 
 using MonoTorrent;
 using MonoTorrent.Client;
+using MonoTorrent.Connections.Peer;
 using MonoTorrent.Connections.TrackerServer;
 using MonoTorrent.PieceWriter;
 using MonoTorrent.TrackerServer;
@@ -139,7 +141,7 @@ namespace MultiStreamDemo
                 seederWriter.TorrentInfo = torrent;
                 streamerWriter.TorrentInfo = torrent;
 
-                Console.WriteLine ($"Torrent: \"{torrent.Name}\" ({torrent.Files.Count} files, {torrent.PieceCount} pieces)");
+                Console.WriteLine ($"Torrent: \"{torrent.Name}\" ({torrent.Files.Count} files, {torrent.PieceCount ()} pieces)");
 
                 var seederManager = await StartSeeder (seederEngine, torrent, seederDir.FullName);
                 var streamerManager = await StartStreamer (streamerEngine, torrent, streamerDir.FullName);
@@ -458,18 +460,20 @@ namespace MultiStreamDemo
 
         static ClientEngine CreateEngine (int port, Factories factories)
         {
-            var settings = new EngineSettingsBuilder {
+            var settings = new EngineSettings () with {
                 ListenEndPoints = new Dictionary<string, IPEndPoint> {
                     { "ipv4", new IPEndPoint (IPAddress.Any, port) }
-                },
+                }.ToImmutableDictionary (),
                 ReportedListenEndPoints = new Dictionary<string, IPEndPoint> {
                     { "ipv4", new IPEndPoint (IPAddress.Loopback, 0) }
-                },
+                }.ToImmutableDictionary (),
                 AutoSaveLoadFastResume = false,
-                DhtEndPoint = null,
+                EnableDht = false,
+                AllowedTransports = ImmutableArray.Create (PeerTransport.Tcp),
                 AllowPortForwarding = false,
+                AllowLocalPeerDiscovery = false,
             };
-            return new ClientEngine (settings.ToSettings (), factories);
+            return new ClientEngine (settings, factories);
         }
 
         const int DemoPieceLength = Constants.BlockSize;
@@ -499,8 +503,8 @@ namespace MultiStreamDemo
 
         static async Task<TorrentManager> StartSeeder (ClientEngine engine, Torrent torrent, string saveDir)
         {
-            var manager = await engine.AddAsync (torrent, saveDir, new TorrentSettingsBuilder { CreateContainingDirectory = false }.ToSettings ());
-            var fastResume = new FastResume (torrent.InfoHashes, new BitField (torrent.PieceCount).SetAll (true), new BitField (torrent.PieceCount));
+            var manager = await engine.AddAsync (torrent, saveDir, new TorrentSettings () with { CreateContainingDirectory = false });
+            var fastResume = new FastResume (torrent.InfoHashes, new BitField (torrent.PieceCount ()).SetAll (true), new BitField (torrent.PieceCount ()));
             await manager.LoadFastResumeAsync (fastResume);
 
             var seeding = new TaskCompletionSource<bool> ();
@@ -521,8 +525,11 @@ namespace MultiStreamDemo
 
         static async Task<TorrentManager> StartStreamer (ClientEngine engine, Torrent torrent, string saveDir)
         {
-            var manager = await engine.AddStreamingAsync (torrent, saveDir, new TorrentSettingsBuilder { CreateContainingDirectory = false }.ToSettings ());
-            var fastResume = new FastResume (torrent.InfoHashes, new BitField (torrent.PieceCount).SetAll (true), new BitField (torrent.PieceCount));
+            var manager = await engine.AddStreamingAsync (torrent, saveDir, new TorrentSettings () with {
+                CreateContainingDirectory = false,
+                MaximumConcurrentStreams = 0, // unlimited
+            });
+            var fastResume = new FastResume (torrent.InfoHashes, new BitField (torrent.PieceCount ()).SetAll (true), new BitField (torrent.PieceCount ()));
             await manager.LoadFastResumeAsync (fastResume);
             await manager.StartAsync ();
             return manager;
