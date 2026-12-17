@@ -100,7 +100,8 @@ namespace MonoTorrent.PiecePicking
 
     public partial class StandardPicker : IPiecePicker
     {
-        static ICache<Piece> PieceCache { get; } = new SynchronizedCache<Piece> (() => new Piece ());
+        // Every torrent has data of a different size. We should cache the block array and piece data in an instance variable.
+        ICache<Piece> PieceCache { get; set; }
 
         // static readonly Logger logger = Logger.Create (nameof(StandardPicker));
 
@@ -110,6 +111,7 @@ namespace MonoTorrent.PiecePicking
 
         public StandardPicker ()
         {
+            PieceCache = new Cache<Piece> (() => new Piece ());
         }
 
         public int CancelRequests (IRequester peer, int startIndex, int endIndex, Span<PieceSegment> cancellations)
@@ -129,13 +131,28 @@ namespace MonoTorrent.PiecePicking
                 }
             }
 
-            Requests.ClearMostRecentRequest (peer);
+            // Preserve the peer's piece cursor when the most recent piece still has outstanding
+            // requests to this peer outside the cancelled range. Resetting it unconditionally
+            // forces the next PickPiece call to abandon an in-progress piece unnecessarily.
+            if (Requests.TryGetMostRecentRequest (peer, out Piece? mostRecent)) {
+                bool stillRequesting = false;
+                if (mostRecent.Index < startIndex || mostRecent.Index > endIndex) {
+                    foreach (ref Block block in mostRecent.Blocks) {
+                        if (!block.Received && block.RequestedOff == peer) {
+                            stillRequesting = true;
+                            break;
+                        }
+                    }
+                }
+                if (!stillRequesting)
+                    Requests.ClearMostRecentRequest (peer);
+            }
             return length - cancellations.Length;
         }
 
         void CancelRequests (IRequester peer, Piece piece, ref Span<PieceSegment> cancellations)
         {
-            foreach (ref Block block in piece.Blocks.AsSpan ()) {
+            foreach (ref Block block in piece.Blocks) {
                 if (!block.Received && block.RequestedOff == peer) {
                     block.CancelRequest ();
                     piece.Abandoned = true;
@@ -212,6 +229,7 @@ namespace MonoTorrent.PiecePicking
 
             CanRequestBitField = new BitField (TorrentData.PieceCount);
             Requests = new PickedPieces (TorrentData.PieceCount);
+            PieceCache = new Cache<Piece> (() => new Piece ());
         }
 
         public bool IsInteresting (IRequester peer, ReadOnlyBitField bitfield)
@@ -246,15 +264,6 @@ namespace MonoTorrent.PiecePicking
             // Now we see what pieces the peer has that we don't have and try and request one
             return GetStandardRequest (peer, available, startIndex, endIndex, requests);
         }
-
-        public void Reset ()
-        {
-            if (TorrentData != null)
-                Requests = new PickedPieces (TorrentData.PieceCount);
-        }
-
-        static readonly Func<Piece, int, int> IndexComparer = (Piece piece, int comparand)
-            => piece.Index.CompareTo (comparand);
 
         public bool ValidatePiece (IRequester peer, PieceSegment request, out bool pieceComplete, HashSet<IRequester> peersInvolved)
         {
@@ -340,11 +349,17 @@ namespace MonoTorrent.PiecePicking
                 return false;
 
             if (Requests.TryGetMostRecentRequest (peer, out Piece? mostRecent)) {
-                foreach (ref Block block in mostRecent.Blocks.AsSpan ())
-                    if (!block.Requested && !block.Received) {
-                        segment = block.CreateRequest (peer);
-                        return true;
-                    }
+                // Only continue the peer's current piece when it still falls inside the
+                // caller-requested range. Callers such as StreamingPieceRequester depend on
+                // ranged Continue*Request after a seek; filling an out-of-range "most recent"
+                // piece would ignore the new high-priority window.
+                if (mostRecent.Index >= startIndex && mostRecent.Index <= endIndex) {
+                    foreach (ref Block block in mostRecent.Blocks)
+                        if (!block.Requested && !block.Received) {
+                            segment = block.CreateRequest (peer);
+                            return true;
+                        }
+                }
 
                 if (maxDuplicateRequests == 1 && !allowAbandoned && !allowAny)
                     return false;
@@ -361,7 +376,7 @@ namespace MonoTorrent.PiecePicking
                 // For each piece that was assigned to this peer, try to request a block from it
                 // A piece is 'assigned' to a peer if he is the first person to request a block from that piece
                 if (allowAny || (allowAbandoned && p.Abandoned) || peer == p.Blocks[0].RequestedOff) {
-                    foreach (ref Block block in p.Blocks.AsSpan ()) {
+                    foreach (ref Block block in p.Blocks) {
                         if (!block.Requested && !block.Received) {
                             segment = block.CreateRequest (peer);
                             return true;

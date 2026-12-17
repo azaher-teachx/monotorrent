@@ -1,5 +1,6 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
+using System.Collections.Immutable;
 using System.IO;
 using System.Linq;
 using System.Net;
@@ -8,6 +9,7 @@ using System.Threading.Tasks;
 using MonoTorrent;
 using MonoTorrent.Client;
 using MonoTorrent.Connections;
+using MonoTorrent.Connections.Peer;
 using MonoTorrent.Connections.TrackerServer;
 using MonoTorrent.PieceWriter;
 using MonoTorrent.TrackerServer;
@@ -133,7 +135,7 @@ namespace ClientSample
                 throw new NotImplementedException ();
             }
 
-            public ReusableTask WriteAsync (ITorrentManagerInfo torrent, BlockInfo block, Memory<byte> buffer, bool preferSkipCache)
+            public ReusableTask WriteAsync (ITorrentManagerInfo torrent, BlockInfo block, ReadOnlyMemory<byte> buffer, bool preferSkipCache)
             {
                 throw new NotImplementedException ();
             }
@@ -183,19 +185,20 @@ namespace ClientSample
             // Now create/start the seeder.
             int port = 37000;
             var seeder = new ClientEngine (
-                new EngineSettingsBuilder {
-                    AllowedEncryption = new List<EncryptionType> { EncryptionType.PlainText },
-                    ListenEndPoints = new Dictionary<string, IPEndPoint> { { "ipv4", new IPEndPoint (IPAddress.Any, port++) } },
-                    DhtEndPoint = null,
+                new EngineSettings () with {
+                    AllowedEncryption = ImmutableArray.Create<EncryptionType> (EncryptionType.PlainText),
+                    AllowedTransports = ImmutableArray.Create (PeerTransport.Tcp),
+                    ListenEndPoints = new Dictionary<string, IPEndPoint> { { "ipv4", new IPEndPoint (IPAddress.Any, port++) } }.ToImmutableDictionary (),
+                    EnableDht = false,
                     AllowLocalPeerDiscovery = false,
-                }.ToSettings (),
+                },
                 Factories.Default.WithBlockCacheCreator ((IPieceWriter writer, long capacity, CachePolicy policy, MemoryPool buffer) => {
                     SeederDataCache.Writer = writer;
                     return SeederDataCache;
                 })
             );
             ;
-            await seeder.AddAsync (Torrent.Load (metadata), DataDir, new TorrentSettingsBuilder { UploadSlots = MaxDownloaders }.ToSettings ());
+            await seeder.AddAsync (Torrent.Load (metadata), DataDir, new TorrentSettings () with { UploadSlots = MaxDownloaders });
             await seeder.Torrents[0].HashCheckAsync (false);
             await seeder.StartAllAsync ();
             await Task.Delay (500);
@@ -203,14 +206,15 @@ namespace ClientSample
             // Now create/start the leechers
             var downloaders = Enumerable.Range (port, MaxDownloaders).Select (p => {
                 return new ClientEngine (
-                    new EngineSettingsBuilder {
-                        AllowedEncryption = new List<EncryptionType> { EncryptionType.PlainText },
+                    new EngineSettings () with {
+                        AllowedEncryption = new List<EncryptionType> { EncryptionType.PlainText }.ToImmutableArray (),
                         DiskCacheBytes = DataSize,
-                        ListenEndPoints = new Dictionary<string, IPEndPoint> { { "ipv4", new IPEndPoint (IPAddress.Any, p) } },
-                        DhtEndPoint = null,
+                        ListenEndPoints = new Dictionary<string, IPEndPoint> { { "ipv4", new IPEndPoint (IPAddress.Any, p) } }.ToImmutableDictionary (),
+                        EnableDht = false,
+                        AllowedTransports = ImmutableArray.Create (PeerTransport.Tcp),
                         AllowLocalPeerDiscovery = false,
                         CacheDirectory = Path.Combine (DataDir, "Downloader_" + port + "_CacheDirectory")
-                    }.ToSettings (),
+                    },
                     Factories.Default.WithPieceWriterCreator (maxOpenFiles => new NullWriter ())
                 );
                 ;

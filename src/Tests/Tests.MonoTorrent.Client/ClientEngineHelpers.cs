@@ -1,5 +1,6 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
+using System.Collections.Immutable;
 using System.Diagnostics;
 using System.IO;
 using System.Linq;
@@ -7,6 +8,7 @@ using System.Net;
 using System.Threading;
 
 using MonoTorrent.Connections;
+using MonoTorrent.Connections.Peer;
 
 namespace MonoTorrent.Client
 {
@@ -38,17 +40,20 @@ namespace MonoTorrent.Client
             string cacheDirectory = null,
             bool usePartialFiles = false)
         {
-            return new EngineSettingsBuilder {
+            return new EngineSettings () with {
                 AllowLocalPeerDiscovery = allowLocalPeerDiscovery,
                 AllowPortForwarding = allowPortForwarding,
-                AllowedEncryption = (allowedEncryption ?? EncryptionTypes.All).ToList (),
+                AllowedEncryption = (allowedEncryption ?? EncryptionTypes.All).ToImmutableArray (),
+                AllowedTransports = dhtEndPoint == null ? ImmutableArray.Create (PeerTransport.Tcp) : ImmutableArray.Create (PeerTransport.Tcp, PeerTransport.Utp),
                 AutoSaveLoadFastResume = automaticFastResume,
                 AutoSaveLoadMagnetLinkMetadata = autoSaveLoadMagnetLinkMetadata,
-                CacheDirectory = cacheDirectory ?? Path.Combine (Path.GetDirectoryName (typeof (EngineSettingsBuilder).Assembly.Location)!, "test_cache_dir"),
-                DhtEndPoint = dhtEndPoint,
-                ListenEndPoints = new Dictionary<string, IPEndPoint> (listenEndPoints ?? new Dictionary<string, IPEndPoint> ()),
+                CacheDirectory = cacheDirectory ?? Path.Combine (Path.GetDirectoryName (typeof (EngineSettings).Assembly.Location)!, "test_cache_dir"),
+                EnableDht = dhtEndPoint != null,
+                ListenEndPoints = new Dictionary<string, IPEndPoint> (listenEndPoints ?? (dhtEndPoint is null
+                    ? new Dictionary<string, IPEndPoint> ()
+                    : new Dictionary<string, IPEndPoint> { { "ipv4", dhtEndPoint } })).ToImmutableDictionary (),
                 UsePartialFiles = usePartialFiles,
-            }.ToSettings ();
+            };
         }
     }
 }

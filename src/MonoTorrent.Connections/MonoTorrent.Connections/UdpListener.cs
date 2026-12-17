@@ -28,55 +28,127 @@
 
 
 using System;
+using System.Buffers.Binary;
+using System.Linq;
+using System.Linq.Expressions;
 using System.Net;
 using System.Net.Sockets;
 using System.Threading;
 using System.Threading.Tasks;
 
+using ReusableTasks;
+
 namespace MonoTorrent.Connections
 {
-    public abstract class UdpListener : SocketListener, ISocketMessageListener
+    public class UdpListener : SocketListener, ISocketMessageListener
     {
-        public event Action<ReadOnlyMemory<byte>, IPEndPoint>? MessageReceived;
+        public event Action<ReadOnlyMemory<byte>, CompactEndPoint>? MessageReceived;
 
-        UdpClient? Client { get; set; }
+        Socket? Client { get; set; }
+        SocketAddress? receiveAddress;
+        readonly SemaphoreSlim sendLocker = new SemaphoreSlim (1, 1);
 
-        protected UdpListener (IPEndPoint endpoint)
+        public int? ReceiveBufferSize { get; set; }
+
+        public int? SendBufferSize { get; set; }
+
+        public UdpListener (IPEndPoint endpoint)
             : base (endpoint)
         {
         }
 
-        public async Task SendAsync (ReadOnlyMemory<byte> buffer, IPEndPoint endpoint)
+        public ReusableTask SendAsync (ReadOnlyMemory<byte> buffer, CompactEndPoint endpoint)
+            => SendAsync (buffer, endpoint, dontFragment: false);
+
+        internal async ReusableTask SendAsync (ReadOnlyMemory<byte> buffer, CompactEndPoint endpoint, bool dontFragment)
         {
-            if (Status == ListenerStatus.PortNotFree)
-                throw new InvalidOperationException ($"The listener could not bind to ${LocalEndPoint}. Choose a new listening endpoint.");
-            if (Status == ListenerStatus.NotListening || Client == null)
-                throw new InvalidOperationException ("You must invoke StartAsync before sending or receiving a message with this listener.");
-            await Client.SendAsync (buffer, endpoint).ConfigureAwait (false);
+            await sendLocker.WaitAsync ().ConfigureAwait (false);
+            try {
+                var client = Client;
+                if (Status == ListenerStatus.PortNotFree)
+                    throw new InvalidOperationException ($"The listener could not bind to ${LocalEndPoint}. Choose a new listening endpoint.");
+                if (Status == ListenerStatus.NotListening || client == null)
+                    throw new InvalidOperationException ("You must invoke StartAsync before sending or receiving a message with this listener.");
+
+                var sendAddress = new SocketAddress (PreferredLocalEndPoint.AddressFamily);
+                if (!endpoint.TryWriteBytes (sendAddress))
+                    throw new InvalidOperationException ("Couldn't write compact endpoint to socketaddress");
+
+                if (!dontFragment) {
+                    await client.SendToAsync (buffer, SocketFlags.None, sendAddress).ConfigureAwait (false);
+                    return;
+                }
+
+                bool restoreDontFragment = false;
+                try {
+                    if (!client.DontFragment) {
+                        client.DontFragment = true;
+                        restoreDontFragment = true;
+                    }
+                    await client.SendToAsync (buffer, SocketFlags.None, sendAddress).ConfigureAwait (false);
+                } finally {
+                    if (restoreDontFragment) {
+                        try {
+                            client.DontFragment = false;
+                        } catch (ObjectDisposedException) {
+                        }
+                    }
+                }
+            } finally {
+                sendLocker.Release ();
+            }
         }
 
         protected override void Start (CancellationToken token)
         {
             base.Start (token);
 
-            UdpClient client = Client = new UdpClient (PreferredLocalEndPoint);
-            LocalEndPoint = (IPEndPoint?) client.Client.LocalEndPoint;
+            receiveAddress = new SocketAddress (PreferredLocalEndPoint.AddressFamily);
+            var socket = new Socket (
+                PreferredLocalEndPoint.AddressFamily,
+                SocketType.Dgram,
+                ProtocolType.Udp);
+
+            if (ReceiveBufferSize.HasValue)
+                socket.ReceiveBufferSize = ReceiveBufferSize.Value;
+            if (SendBufferSize.HasValue)
+                socket.SendBufferSize = SendBufferSize.Value;
+
+            // Suppress Windows ICMP port-unreachable errors terminating the receive loop.
+            if (OperatingSystem.IsWindows ()) {
+                const int SIO_UDP_CONNRESET = unchecked((int) 0x9800000C);
+                socket.IOControl (SIO_UDP_CONNRESET, new byte[] { 0 }, null);
+            }
+
+            socket.Bind (PreferredLocalEndPoint);
+
+            Client = socket;
+            LocalEndPoint = (IPEndPoint?) socket.LocalEndPoint;
             token.Register (() => {
-                client.Dispose ();
+                Client.Dispose ();
                 Client = null;
             });
 
-            ReceiveAsync (client, token);
+            ReceiveAsync (Client, token);
         }
 
-        async void ReceiveAsync (UdpClient client, CancellationToken token)
+        async void ReceiveAsync (Socket client, CancellationToken token)
         {
-            while (!token.IsCancellationRequested) {
+            Memory<byte> buffer = new byte[65_536];
+            while (!token.IsCancellationRequested && receiveAddress is not null) {
                 try {
-                    UdpReceiveResult result = await client.ReceiveAsync (token).ConfigureAwait (false);
+                    var bytesReceived = await client.ReceiveFromAsync (
+                        buffer,
+                        SocketFlags.None,
+                        receiveAddress).ConfigureAwait (false);
 
+                    if (bytesReceived == 0)
+                        continue;
+
+                    var msg = buffer.Slice (0, bytesReceived).ToArray ();
+                    var endPoint = new CompactEndPoint (receiveAddress);
                     if (!token.IsCancellationRequested)
-                        MessageReceived?.Invoke (result.Buffer, result.RemoteEndPoint);
+                        RaiseMessageReceived (msg, endPoint);
                 } catch (SocketException ex) {
                     // If the destination computer closes the connection
                     // we get error code 10054. We need to keep receiving on
@@ -88,5 +160,11 @@ namespace MonoTorrent.Connections
                 }
             }
         }
+
+        internal void ProcessDatagram (byte[] buffer, CompactEndPoint endpoint)
+            => RaiseMessageReceived (buffer.ToArray (), endpoint);
+
+        void RaiseMessageReceived (ReadOnlyMemory<byte> buffer, CompactEndPoint endpoint)
+            => MessageReceived?.Invoke (buffer, endpoint);
     }
 }

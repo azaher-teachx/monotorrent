@@ -29,6 +29,7 @@
 
 using System;
 using System.Collections.Generic;
+using System.Collections.Immutable;
 using System.Collections.ObjectModel;
 using System.IO;
 using System.Linq;
@@ -42,12 +43,15 @@ using System.Threading.Tasks;
 using MonoTorrent.BEncoding;
 using MonoTorrent.Client.Listeners;
 using MonoTorrent.Client.RateLimiters;
+using MonoTorrent.Connections;
 using MonoTorrent.Connections.Dht;
 using MonoTorrent.Connections.Peer;
+using MonoTorrent.Connections.Peer.Utp;
 using MonoTorrent.Dht;
 using MonoTorrent.Logging;
 using MonoTorrent.PieceWriter;
 using MonoTorrent.PortForwarding;
+using MonoTorrent.Streaming;
 
 using ReusableTasks;
 
@@ -195,6 +199,7 @@ namespace MonoTorrent.Client
         readonly SemaphoreSlim dhtNodeLocker;
 
         readonly ListenManager listenManager;         // Listens for incoming connections and passes them off to the correct TorrentManager
+        Task portMappingTask = Task.CompletedTask;
         int tickCount;
         /// <summary>
         /// The <see cref="TorrentManager"/> instances registered by the user.
@@ -205,7 +210,7 @@ namespace MonoTorrent.Client
         /// The <see cref="TorrentManager"/> instances registered by the user and the instances
         /// implicitly created by <see cref="DownloadMetadataAsync(MagnetLink, CancellationToken)"/>.
         /// </summary>
-        readonly List<TorrentManager> allTorrents;
+        readonly Dictionary<InfoHash, TorrentManager> allTorrents;
 
         readonly RateLimiter uploadLimiter;
         readonly RateLimiterGroup uploadLimiters;
@@ -219,11 +224,9 @@ namespace MonoTorrent.Client
 
         public ConnectionManager ConnectionManager { get; }
 
-        public IDht Dht { get; private set; }
+        public IDht Dht => DhtEngine;
 
-        internal IDhtEngine DhtEngine { get; private set; }
-
-        IDhtListener DhtListener { get; set; }
+        internal DhtEngineWrapper DhtEngine { get; private set; }
 
         public DiskManager DiskManager { get; }
 
@@ -233,10 +236,9 @@ namespace MonoTorrent.Client
 
 
         /// <summary>
-        /// A readonly list of the listeners which the engine is using to receive incoming connections from other peers.
-        /// This are created by passing <see cref="EngineSettings.ListenEndPoints"/> to the <see cref="Factories.CreatePeerConnectionListener(IPEndPoint)"/> factory method.
+        /// The stable listener façade created from <see cref="EngineSettings.ListenEndPoints"/>.
         /// </summary>
-        public IList<IPeerConnectionListener> PeerListeners { get; private set; } = Array.Empty<IPeerConnectionListener> ();
+        public EngineListenerBundle ListenerBundle { get; }
 
         internal ILocalPeerDiscovery LocalPeerDiscovery { get; private set; }
 
@@ -254,7 +256,15 @@ namespace MonoTorrent.Client
 
         public EngineSettings Settings { get; private set; }
 
+        /// <summary>
+        /// Shared HTTP listener used by all <see cref="IHttpStream"/> sessions created through
+        /// this engine. One URI is allocated per stream session.
+        /// </summary>
+        internal HttpStreamingServer HttpStreamingServer { get; private set; }
+
         public IList<TorrentManager> Torrents { get; }
+
+        internal ReusableSemaphore TrackerAnnounceLimiter { get; }
 
         public long TotalDownloadRate {
             get {
@@ -293,7 +303,6 @@ namespace MonoTorrent.Client
 
         public ClientEngine (EngineSettings settings, Factories factories)
         {
-            settings = settings ?? throw new ArgumentNullException (nameof (settings));
             Factories = factories ?? throw new ArgumentNullException (nameof (factories));
 
             // This is just a sanity check to make sure the ReusableTasks.dll assembly is
@@ -301,19 +310,24 @@ namespace MonoTorrent.Client
             GC.KeepAlive (ReusableTasks.ReusableTask.CompletedTask);
 
             PeerId = GeneratePeerId ();
-            Settings = settings ?? throw new ArgumentNullException (nameof (settings));
+
+            // Runs validations and recomputes properties whose values are cached versions of things users can set with the 'with' operator.
+            Settings = EngineSettings.Create (settings);
             CheckSettingsAreValid (Settings);
 
-            allTorrents = new List<TorrentManager> ();
+            allTorrents = new Dictionary<InfoHash, TorrentManager> ();
             dhtNodeLocker = new SemaphoreSlim (1, 1);
             publicTorrents = new List<TorrentManager> ();
             Torrents = new ReadOnlyCollection<TorrentManager> (publicTorrents);
 
             DiskManager = new DiskManager (Settings, Factories);
+            HttpStreamingServer = new HttpStreamingServer (Settings.HttpStreamingPrefix);
 
             ConnectionManager = new ConnectionManager (PeerId, Settings, Factories, DiskManager);
-            listenManager = new ListenManager (this);
+            ListenerBundle = CreateListenerBundle (Settings);
+            listenManager = new ListenManager (this, ListenerBundle);
             PortForwarder = Factories.CreatePortForwarder ();
+            ListenerBundle.BoundEndPointsChanged += ListenerBundleBoundEndPointsChanged;
 
             MainLoop.QueueTimeout (TimeSpan.FromMilliseconds (TickLength), delegate {
                 if (IsRunning && !Disposed)
@@ -332,19 +346,19 @@ namespace MonoTorrent.Client
                 uploadLimiter
             };
 
-            PeerListeners = Array.AsReadOnly (settings.ListenEndPoints.Values.Select (t => Factories.CreatePeerConnectionListener (t)).ToArray ());
-            listenManager.SetListeners (PeerListeners);
+            ConnectionManager.UtpPeerConnectionFactory = new UtpPeerConnectionFactory (ListenerBundle);
+            var engine = Settings.EnableDht ? Factories.CreateDht () : new NullDhtEngine ();
+            engine.SetBootstrapRoutersAsync (Settings.DhtBootstrapRouters).AsTask ().GetAwaiter ().GetResult ();
 
-            DhtListener = (settings.DhtEndPoint == null ? null : Factories.CreateDhtListener (settings.DhtEndPoint)) ?? new NullDhtListener ();
-            DhtEngine = (settings.DhtEndPoint == null ? null : Factories.CreateDht ()) ?? new NullDhtEngine ();
-            Dht = new DhtEngineWrapper (DhtEngine);
-            DhtEngine.SetListenerAsync (DhtListener).GetAwaiter ().GetResult ();
+            DhtEngine = new DhtEngineWrapper (engine);
+            DhtEngine.SetListenerAsync (ListenerBundle).AsTask ().GetAwaiter ().GetResult ();
 
-            DhtEngine.StateChanged += DhtEngineStateChanged;
             DhtEngine.PeersFound += DhtEnginePeersFound;
             LocalPeerDiscovery = new NullLocalPeerDiscovery ();
 
-            RegisterLocalPeerDiscovery (settings.AllowLocalPeerDiscovery ? Factories.CreateLocalPeerDiscovery () : null);
+            TrackerAnnounceLimiter = new ReusableSemaphore (15);
+
+            RegisterLocalPeerDiscovery (Settings.AllowLocalPeerDiscovery ? Factories.CreateLocalPeerDiscovery () : null);
         }
 
         #endregion
@@ -367,8 +381,12 @@ namespace MonoTorrent.Client
 
             var metadataCachePath = Settings.GetMetadataPath (torrent.InfoHashes);
             if (metadataPath != metadataCachePath) {
-                Directory.CreateDirectory (Path.GetDirectoryName (metadataCachePath)!);
-                File.Copy (metadataPath, metadataCachePath, true);
+                try {
+                    File.Copy (metadataPath, metadataCachePath, true);
+                } catch {
+                    Directory.CreateDirectory (Path.GetDirectoryName (metadataCachePath)!);
+                    File.Copy (metadataPath, metadataCachePath, true);
+                }
             }
             return await AddAsync (null, torrent, saveDirectory, settings);
         }
@@ -485,7 +503,11 @@ namespace MonoTorrent.Client
             if (manager.State != TorrentState.Stopped)
                 throw new TorrentException ("The manager must be stopped before it can be unregistered");
 
-            allTorrents.Remove (manager);
+            if (manager.InfoHashes.V1 is not null)
+                allTorrents.Remove (manager.InfoHashes.V1);
+            if (manager.InfoHashes.V2 is not null)
+                allTorrents.Remove (manager.InfoHashes.V2.Truncate ());
+
             publicTorrents.Remove (manager);
             ConnectionManager.Remove (manager);
             listenManager.Remove (manager.InfoHashes);
@@ -511,8 +533,15 @@ namespace MonoTorrent.Client
         async Task<bool> RemoveAsync (InfoHashes infoHashes, RemoveMode mode)
         {
             await MainLoop;
-            var manager = allTorrents.FirstOrDefault (t => t.InfoHashes == infoHashes);
-            return manager != null && await RemoveAsync (manager, mode);
+
+            if (infoHashes.V1 is not null && allTorrents.TryGetValue (infoHashes.V1, out var manager))
+                await RemoveAsync (manager, mode);
+            else if (infoHashes.V2 is not null && allTorrents.TryGetValue (infoHashes.V2.Truncate (), out manager))
+                await RemoveAsync (manager, mode);
+            else
+                return false;
+
+            return true;
         }
 
         async Task ChangePieceWriterAsync (IPieceWriter writer)
@@ -537,7 +566,8 @@ namespace MonoTorrent.Client
             if (infoHashes == null)
                 return false;
 
-            return allTorrents.Exists (m => m.InfoHashes == infoHashes);
+            return (infoHashes.V1 is not null && allTorrents.ContainsKey (infoHashes.V1))
+                || (infoHashes.V2 is not null && allTorrents.ContainsKey (infoHashes.V2.Truncate ()));
         }
 
         public bool Contains (Torrent torrent)
@@ -565,14 +595,12 @@ namespace MonoTorrent.Client
 
             Disposed = true;
             MainLoop.QueueWait (() => {
-                foreach (var listener in PeerListeners)
-                    listener.Stop ();
-                listenManager.SetListeners (Array.Empty<IPeerConnectionListener> ());
+                ListenerBundle.Stop ();
 
-                DhtListener.Stop ();
                 DhtEngine.Dispose ();
 
                 DiskManager.Dispose ();
+                HttpStreamingServer.Dispose ();
                 LocalPeerDiscovery.Stop ();
             });
         }
@@ -608,9 +636,7 @@ namespace MonoTorrent.Client
             try {
                 await MainLoop;
 
-                TorrentManager? manager = allTorrents.FirstOrDefault (t => t.InfoHashes.Contains (args.InfoHash));
-                // There's no TorrentManager in the engine
-                if (manager == null)
+                if (!allTorrents.TryGetValue (args.InfoHash.Truncate (), out var manager))
                     return;
 
                 // The torrent is marked as private, so we can't add random people
@@ -648,7 +674,11 @@ namespace MonoTorrent.Client
             if (Contains (manager.InfoHashes))
                 throw new TorrentException ("A manager for this torrent has already been registered");
 
-            allTorrents.Add (manager);
+            if (manager.InfoHashes.V1 is not null)
+                allTorrents.Add (manager.InfoHashes.V1, manager);
+            if (manager.InfoHashes.V2 is not null)
+                allTorrents.Add (manager.InfoHashes.V2.Truncate (), manager);
+
             if (isPublic)
                 publicTorrents.Add (manager);
             ConnectionManager.Add (manager);
@@ -658,7 +688,7 @@ namespace MonoTorrent.Client
             manager.UploadLimiters.Add (uploadLimiters);
             if (DhtEngine != null && manager.Torrent?.Nodes != null && DhtEngine.State != DhtState.Ready) {
                 try {
-                    DhtEngine.Add (manager.Torrent.Nodes.OfType<BEncodedString> ().Select (t => t.AsMemory ()));
+                    _ = DhtEngine.AddAsync (manager.Torrent.Nodes.OfType<BEncodedString> ().Select (t => t.AsMemory ()));
                 } catch {
                     // FIXME: Should log this somewhere, though it's not critical
                 }
@@ -668,16 +698,15 @@ namespace MonoTorrent.Client
         async Task RegisterDht (IDhtEngine engine)
         {
             if (DhtEngine != null) {
-                DhtEngine.StateChanged -= DhtEngineStateChanged;
                 DhtEngine.PeersFound -= DhtEnginePeersFound;
                 await DhtEngine.StopAsync ();
                 DhtEngine.Dispose ();
             }
-            DhtEngine = engine ?? new NullDhtEngine ();
-            Dht = new DhtEngineWrapper (DhtEngine);
 
-            DhtEngine.StateChanged += DhtEngineStateChanged;
+            DhtEngine = new DhtEngineWrapper (engine ?? new NullDhtEngine ());
+
             DhtEngine.PeersFound += DhtEnginePeersFound;
+            await DhtEngine.SetListenerAsync (ListenerBundle);
             if (IsRunning)
                 await DhtEngine.StartAsync (await MaybeLoadDhtNodes ());
         }
@@ -705,8 +734,7 @@ namespace MonoTorrent.Client
         {
             await MainLoop;
 
-            TorrentManager? manager = allTorrents.FirstOrDefault (t => t.InfoHashes.Contains (e.InfoHash));
-            if (manager == null)
+            if (!allTorrents.TryGetValue (e.InfoHash.Truncate (), out var manager))
                 return;
 
             if (manager.CanUseDht) {
@@ -717,28 +745,6 @@ namespace MonoTorrent.Client
                 // This is only used for unit testing to validate that even if the DHT engine
                 // finds peers for a private torrent, we will not add them to the manager.
                 manager.RaisePeersFound (new DhtPeersAdded (manager, 0, 0));
-            }
-        }
-
-        async void DhtEngineStateChanged (object? o, EventArgs e)
-        {
-            if (DhtEngine.State != DhtState.Ready)
-                return;
-
-            await MainLoop;
-            foreach (TorrentManager manager in allTorrents) {
-                if (!manager.CanUseDht)
-                    continue;
-
-                // IPV6: Also report to an ipv6 DHT node
-                if (manager.InfoHashes.V1 != null) {
-                    DhtEngine.Announce (manager.InfoHashes.V1, GetOverrideOrActualListenPort ("ipv4") ?? -1);
-                    DhtEngine.GetPeers (manager.InfoHashes.V1);
-                }
-                if (manager.InfoHashes.V2 != null) {
-                    DhtEngine.Announce (manager.InfoHashes.V2.Truncate (), GetOverrideOrActualListenPort ("ipv4") ?? -1);
-                    DhtEngine.GetPeers (manager.InfoHashes.V2.Truncate ());
-                }
             }
         }
 
@@ -798,8 +804,9 @@ namespace MonoTorrent.Client
             ConnectionManager.TryConnect ();
             DiskManager.Tick ();
 
-            for (int i = 0; i < allTorrents.Count; i++)
-                allTorrents[i].Mode.Tick (tickCount);
+            foreach (var torrent in allTorrents) {
+                torrent.Value.Mode.Tick (tickCount);
+            }
 
             RaiseStatsUpdate (new StatsUpdateEventArgs ());
         }
@@ -826,10 +833,8 @@ namespace MonoTorrent.Client
                 LocalPeerDiscovery.Start ();
                 await DhtEngine.StartAsync (await MaybeLoadDhtNodes ());
 
-                await StartAndPortMapPeerListeners ();
+                await StartListeners ();
 
-                if (DhtListener.LocalEndPoint != null)
-                    await PortForwarder.RegisterMappingAsync (new Mapping (Protocol.Udp, DhtListener.LocalEndPoint.Port));
             }
         }
 
@@ -837,12 +842,17 @@ namespace MonoTorrent.Client
         {
             CheckDisposed ();
             // If all the torrents are stopped, stop ticking
-            IsRunning = allTorrents.Exists (m => m.State != TorrentState.Stopped);
-            if (!IsRunning) {
-                await UnmapAndStopPeerListeners ();
+            bool anyRunning = false;
+            foreach (var v in allTorrents) {
+                if (v.Value.State != TorrentState.Stopped) {
+                    anyRunning = true;
+                    break;
+                }
+            }
 
-                if (DhtListener.LocalEndPoint != null)
-                    await PortForwarder.UnregisterMappingAsync (new Mapping (Protocol.Udp, DhtListener.LocalEndPoint.Port), CancellationToken.None);
+            IsRunning = anyRunning;
+            if (!IsRunning) {
+                await StopListeners ();
 
                 LocalPeerDiscovery.Stop ();
 
@@ -854,31 +864,17 @@ namespace MonoTorrent.Client
             }
         }
 
-        async ReusableTask StartAndPortMapPeerListeners ()
-        {
-            foreach (var v in PeerListeners)
-                v.Start ();
 
-            // The settings could say to listen at port 0, which means 'choose one dynamically'
-            var maps = PeerListeners
-                .Select (t => t.LocalEndPoint!)
-                .Where (t => t != null)
-                .Select (endpoint => PortForwarder.RegisterMappingAsync (new Mapping (Protocol.Tcp, endpoint.Port)))
-                .ToArray ();
-            await Task.WhenAll (maps);
+        async ReusableTask StartListeners ()
+        {
+            ListenerBundle.Start ();
+            await portMappingTask;
         }
 
-        async ReusableTask UnmapAndStopPeerListeners()
+        async ReusableTask StopListeners ()
         {
-            var unmaps = PeerListeners
-                    .Select (t => t.LocalEndPoint!)
-                    .Where (t => t != null)
-                    .Select (endpoint => PortForwarder.UnregisterMappingAsync (new Mapping (Protocol.Tcp, endpoint.Port), CancellationToken.None))
-                    .ToArray ();
-            await Task.WhenAll (unmaps);
-
-            foreach (var listener in PeerListeners)
-                listener.Stop ();
+            ListenerBundle.Stop ();
+            await portMappingTask;
         }
 
         async ReusableTask<ReadOnlyMemory<byte>> MaybeLoadDhtNodes ()
@@ -886,7 +882,7 @@ namespace MonoTorrent.Client
             if (!Settings.AutoSaveLoadDhtCache)
                 return ReadOnlyMemory<byte>.Empty;
 
-            var savePath = Settings.GetDhtNodeCacheFilePath ();
+            var savePath = Settings.DhtNodeCacheFilePath;
             return await Task.Run (() => File.Exists (savePath) ? File.ReadAllBytes (savePath) : ReadOnlyMemory<byte>.Empty);
         }
 
@@ -907,7 +903,7 @@ namespace MonoTorrent.Client
             // TorrentManagers and the file write could happen
             // concurrently.
             using (await dhtNodeLocker.EnterAsync ().ConfigureAwait (false)) {
-                var savePath = Settings.GetDhtNodeCacheFilePath ();
+                var savePath = Settings.DhtNodeCacheFilePath;
                 var parentDir = Path.GetDirectoryName (savePath);
                 if (!(parentDir is null))
                     Directory.CreateDirectory (parentDir);
@@ -918,6 +914,8 @@ namespace MonoTorrent.Client
         public async Task UpdateSettingsAsync (EngineSettings settings)
         {
             await MainLoop.SwitchThread ();
+            // Runs validations and recomputes properties whose values are cached versions of things users can set with the 'with' operator.
+            settings = EngineSettings.Create (settings);
             CheckSettingsAreValid (settings);
 
             await MainLoop;
@@ -952,57 +950,79 @@ namespace MonoTorrent.Client
 
             ConnectionManager.Settings = newSettings;
 
+            await DhtEngine.SetBootstrapRoutersAsync (newSettings.DhtBootstrapRouters);
+
             if (oldSettings.UsePartialFiles != newSettings.UsePartialFiles) {
                 foreach (var manager in Torrents)
                     await manager.UpdateUsePartialFiles (newSettings.UsePartialFiles);
             }
             if (oldSettings.AllowPortForwarding != newSettings.AllowPortForwarding) {
-                if (newSettings.AllowPortForwarding)
+                if (newSettings.AllowPortForwarding) {
                     await PortForwarder.StartAsync (CancellationToken.None);
-                else
+                    ListenerBundleBoundEndPointsChanged (ListenerBundle, new BoundEndPointsChangedEventArgs (ImmutableArray<(Protocol Protocol, IPEndPoint EndPoint)>.Empty, ListenerBundle.BoundEndPoints));
+                    await portMappingTask;
+                } else
                     await PortForwarder.StopAsync (removeExistingMappings: true, CancellationToken.None);
             }
 
-            if (oldSettings.DhtEndPoint != newSettings.DhtEndPoint) {
-                if (DhtListener.LocalEndPoint != null)
-                    await PortForwarder.UnregisterMappingAsync (new Mapping (Protocol.Udp, DhtListener.LocalEndPoint.Port), CancellationToken.None);
-                DhtListener.Stop ();
+            if (!oldSettings.ListenEndPoints.SequenceEqual (newSettings.ListenEndPoints)
+                || oldSettings.EnableDht != newSettings.EnableDht
+                || !oldSettings.AllowedTransports.SequenceEqual (newSettings.AllowedTransports)) {
+                ListenerBundle.Update (
+                    newSettings.ListenEndPoints.Values,
+                    newSettings.AllowedTransports.Contains (PeerTransport.Tcp),
+                    newSettings.AllowedTransports.Contains (PeerTransport.Utp),
+                    newSettings.EnableDht);
 
-                if (newSettings.DhtEndPoint == null) {
-                    DhtListener = new NullDhtListener ();
-                    await RegisterDht (new NullDhtEngine ());
-                } else {
-                    DhtListener = (Settings.DhtEndPoint is null ? null : Factories.CreateDhtListener (Settings.DhtEndPoint)) ?? new NullDhtListener ();
-                    if (IsRunning)
-                        DhtListener.Start ();
+                if (oldSettings.EnableDht != newSettings.EnableDht)
+                    await RegisterDht (newSettings.EnableDht ? Factories.CreateDht () : new NullDhtEngine ());
+                await DhtEngine.SetBootstrapRoutersAsync (newSettings.DhtBootstrapRouters);
 
-                    if (oldSettings.DhtEndPoint == null) {
-                        var dht = Factories.CreateDht ();
-                        await dht.SetListenerAsync (DhtListener);
-                        await RegisterDht (dht);
-
-                    } else {
-                        await DhtEngine.SetListenerAsync (DhtListener);
-                    }
-                }
-
-                if (DhtListener.LocalEndPoint != null)
-                    await PortForwarder.RegisterMappingAsync (new Mapping (Protocol.Udp, DhtListener.LocalEndPoint.Port));
-            }
-
-            if (!oldSettings.ListenEndPoints.SequenceEqual (newSettings.ListenEndPoints)) {
-                await UnmapAndStopPeerListeners ();
-
-                PeerListeners = Array.AsReadOnly (newSettings.ListenEndPoints.Values.Select (t => Factories.CreatePeerConnectionListener (t)).ToArray ());
-                listenManager.SetListeners (PeerListeners);
-
-                if (IsRunning)
-                    await StartAndPortMapPeerListeners ();
+                await portMappingTask;
             }
 
             if (oldSettings.AllowLocalPeerDiscovery != newSettings.AllowLocalPeerDiscovery) {
                 RegisterLocalPeerDiscovery (!newSettings.AllowLocalPeerDiscovery ? null : Factories.CreateLocalPeerDiscovery ());
             }
+        }
+
+        EngineListenerBundle CreateListenerBundle (EngineSettings settings)
+            => Factories.CreateListenerBundle (
+                settings.ListenEndPoints.Values,
+                settings.AllowedTransports.Contains (PeerTransport.Tcp),
+                settings.AllowedTransports.Contains (PeerTransport.Utp),
+                settings.EnableDht);
+
+        internal IEnumerable<IPEndPoint> BoundPeerEndPoints
+            => ListenerBundle.BoundEndPoints
+                .Where (t => (t.Protocol == Protocol.Tcp && Settings.AllowedTransports.Contains (PeerTransport.Tcp))
+                    || (t.Protocol == Protocol.Udp && Settings.AllowedTransports.Contains (PeerTransport.Utp)))
+                .Select (t => t.EndPoint)
+                .Distinct ();
+
+        void ListenerBundleBoundEndPointsChanged (object? sender, BoundEndPointsChangedEventArgs e)
+        {
+            if (!IsRunning || !Settings.AllowPortForwarding)
+                return;
+
+            portMappingTask = portMappingTask.ContinueWith (
+                _ => UpdatePortMappingsAsync (e.OldEndPoints, e.NewEndPoints),
+                CancellationToken.None,
+                TaskContinuationOptions.None,
+                TaskScheduler.Default).Unwrap ();
+        }
+
+        async Task UpdatePortMappingsAsync (
+            ImmutableArray<(Protocol Protocol, IPEndPoint EndPoint)> oldEndPoints,
+            ImmutableArray<(Protocol Protocol, IPEndPoint EndPoint)> newEndPoints)
+        {
+            var oldMappings = oldEndPoints.Select (t => (t.Protocol, t.EndPoint.Port)).Distinct ();
+            var newMappings = newEndPoints.Select (t => (t.Protocol, t.EndPoint.Port)).Distinct ();
+            var unmaps = oldMappings.Except (newMappings)
+                .Select (t => PortForwarder.UnregisterMappingAsync (new Mapping (t.Protocol, t.Port), CancellationToken.None));
+            var maps = newMappings.Except (oldMappings)
+                .Select (t => PortForwarder.RegisterMappingAsync (new Mapping (t.Protocol, t.Port)));
+            await Task.WhenAll (unmaps.Concat (maps));
         }
 
         static BEncodedString GeneratePeerId ()
@@ -1030,7 +1050,7 @@ namespace MonoTorrent.Client
                 return reportedEndPoint.Port;
 
             // Try to get the actual port first.
-            foreach (var endPoint in PeerListeners.Select (t => t.LocalEndPoint!).Where (t => t != null)) {
+            foreach (var endPoint in BoundPeerEndPoints) {
                 if (scheme == "ipv4" && endPoint.AddressFamily == AddressFamily.InterNetwork)
                     return endPoint.Port;
                 if (scheme == "ipv6" && endPoint.AddressFamily == AddressFamily.InterNetworkV6)
@@ -1038,7 +1058,7 @@ namespace MonoTorrent.Client
             }
 
             // If there was a listener but it hadn't successfully bound to a port, return the preferred port port... if it's non-zero.
-            foreach (var endPoint in PeerListeners.Select (t => t.PreferredLocalEndPoint!).Where (t => t != null)) {
+            foreach (var endPoint in Settings.ListenEndPoints.Values) {
                 if (scheme == "ipv4" && endPoint.Port != 0 && endPoint.AddressFamily == AddressFamily.InterNetwork)
                     return endPoint.Port;
                 if (scheme == "ipv6" && endPoint.Port != 0 && endPoint.AddressFamily == AddressFamily.InterNetworkV6)

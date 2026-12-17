@@ -10,16 +10,22 @@ using MonoTorrent.Client.Modes;
 using MonoTorrent.Connections;
 using MonoTorrent.Connections.Peer;
 using MonoTorrent.Messages.Peer;
+using MonoTorrent.Messages;
+using MonoTorrent.PortForwarding;
 
 using NUnit.Framework;
 
 using ReusableTasks;
+using System.Collections.Immutable;
 
 namespace MonoTorrent.Client
 {
     [TestFixture]
     public class ConnectionManagerTests
     {
+        static int GetBoundTcpPort (ClientEngine engine)
+            => engine.ListenerBundle.BoundEndPoints.Single (t => t.Protocol == Protocol.Tcp).EndPoint.Port;
+
         [Test]
         public async Task SortByLeastConnections ()
         {
@@ -46,7 +52,7 @@ namespace MonoTorrent.Client
             Assert.AreEqual (torrents[0], manager.Torrents[2]);
         }
 
-        class FakeConnection : IPeerConnection
+        internal class FakeConnection : IPeerConnection
         {
             public ReadOnlyMemory<byte> AddressBytes { get; }
             public bool CanReconnect { get; }
@@ -126,12 +132,12 @@ namespace MonoTorrent.Client
         public async Task CancelPending_SendingHandshake ()
         {
             var fake = new FakeConnection (new Uri ("ipv4://1.2.3.4:56789"));
-            var builder = new EngineSettingsBuilder (EngineHelpers.CreateSettings ()) {
-                ConnectionTimeout = TimeSpan.FromHours (1),
-                AllowedEncryption = new System.Collections.Generic.List<EncryptionType> { EncryptionType.PlainText }
+            var builder = EngineHelpers.CreateSettings () with { 
+                ConnectionTimeouts = new List<TimeSpan> { TimeSpan.FromHours (1) }.ToImmutableArray (),
+                AllowedEncryption = new System.Collections.Generic.List<EncryptionType> { EncryptionType.PlainText }.ToImmutableArray ()
             };
             var engine = EngineHelpers.Create (
-                builder.ToSettings (),
+                builder,
                 EngineHelpers.Factories.WithPeerConnectionCreator ("ipv4", t => {
                     return fake;
                 })
@@ -153,8 +159,7 @@ namespace MonoTorrent.Client
 
             // Handshake should be sent.
             var data = await fake.SendAsyncInvokedTask.Task.WithTimeout ();
-            var message = new HandshakeMessage (data.Span);
-            Assert.AreEqual (message.ProtocolString, Constants.ProtocolStringV100);
+            Assert.IsTrue (new HandshakeMessage (data).ProtocolString.SequenceEqual (Constants.ProtocolStringV100UTF8));
 
             connectionManager.CancelPendingConnects (manager);
             await fake.DisposeAsyncInvokedTask.Task.WithTimeout ();
@@ -164,11 +169,11 @@ namespace MonoTorrent.Client
         [Test]
         public async Task ConnectToSelf ()
         {
-            var seeder = EngineHelpers.Create (new EngineSettingsBuilder (EngineHelpers.CreateSettings ()) {
+            var seeder = EngineHelpers.Create (EngineHelpers.CreateSettings () with {
                 AllowLocalPeerDiscovery = false,
-                AllowedEncryption = new List<EncryptionType> { EncryptionType.RC4Header, EncryptionType.PlainText, EncryptionType.RC4Full },
-                ListenEndPoints = new Dictionary<string, IPEndPoint> { { "ipv4", new IPEndPoint (IPAddress.Loopback, 0) } },
-            }.ToSettings ());
+                AllowedEncryption = new List<EncryptionType> { EncryptionType.RC4Header, EncryptionType.PlainText, EncryptionType.RC4Full }.ToImmutableArray (),
+                ListenEndPoints = new Dictionary<string, IPEndPoint> { { "ipv4", new IPEndPoint (IPAddress.Loopback, 0) } }.ToImmutableDictionary (),
+            });
 
             var magnetLink = new MagnetLink (new InfoHash (Enumerable.Repeat ((byte) 0, 20).ToArray ()));
             var seederManager = await seeder.AddAsync (magnetLink, "tmp_seeder");
@@ -183,7 +188,7 @@ namespace MonoTorrent.Client
             seederManager.ConnectionAttemptFailed += (o, e) => failedPeer.SetResult (e);
 
             // Connect to self
-            await seederManager.AddPeerAsync (new PeerInfo (new Uri ($"ipv4://127.0.0.1:{seeder.PeerListeners[0].LocalEndPoint.Port}")));
+            await seederManager.AddPeerAsync (new PeerInfo (new Uri ($"ipv4://127.0.0.1:{GetBoundTcpPort (seeder)}")));
 
             var failedConnection = await failedPeer.Task;
             Assert.AreEqual (ConnectionFailureReason.ConnectedToSelf, failedConnection.Reason);
@@ -195,16 +200,16 @@ namespace MonoTorrent.Client
         public async Task EncryptionTiers_LastMatches ([Values (true, false)] bool addToSeeder)
         {
             int failedCount = 0;
-            var seeder = EngineHelpers.Create (new EngineSettingsBuilder (EngineHelpers.CreateSettings ()) {
+            var seeder = EngineHelpers.Create (EngineHelpers.CreateSettings () with {
                 AllowLocalPeerDiscovery = false,
-                AllowedEncryption = new List<EncryptionType> { EncryptionType.RC4Header, EncryptionType.PlainText, EncryptionType.RC4Full },
-                ListenEndPoints = new Dictionary<string, IPEndPoint> { { "ipv4", new IPEndPoint (IPAddress.Loopback, 0) } },
-            }.ToSettings ());
-            var leecher = EngineHelpers.Create (new EngineSettingsBuilder (EngineHelpers.CreateSettings ()) {
+                AllowedEncryption = new List<EncryptionType> { EncryptionType.RC4Header, EncryptionType.PlainText, EncryptionType.RC4Full }.ToImmutableArray (),
+                ListenEndPoints = new Dictionary<string, IPEndPoint> { { "ipv4", new IPEndPoint (IPAddress.Loopback, 0) } }.ToImmutableDictionary (),
+            });
+            var leecher = EngineHelpers.Create (EngineHelpers.CreateSettings () with {
                 AllowLocalPeerDiscovery = false,
-                AllowedEncryption = new System.Collections.Generic.List<EncryptionType> { EncryptionType.RC4Full },
-                ListenEndPoints = new Dictionary<string, IPEndPoint> { { "ipv4", new IPEndPoint (IPAddress.Loopback, 0) } },
-            }.ToSettings ());
+                AllowedEncryption = new System.Collections.Generic.List<EncryptionType> { EncryptionType.RC4Full }.ToImmutableArray (),
+                ListenEndPoints = new Dictionary<string, IPEndPoint> { { "ipv4", new IPEndPoint (IPAddress.Loopback, 0) } }.ToImmutableDictionary (),
+            });
 
             var magnetLink = new MagnetLink (new InfoHash (Enumerable.Repeat ((byte) 0, 20).ToArray ()));
             var seederManager = await seeder.AddAsync (magnetLink, "tmp_seeder");
@@ -225,9 +230,9 @@ namespace MonoTorrent.Client
             leecherManager.ConnectionAttemptFailed += (o, e) => failedCount++;
 
             if (addToSeeder)
-                await seederManager.AddPeerAsync (new PeerInfo (new Uri ($"ipv4://127.0.0.1:{leecher.PeerListeners[0].LocalEndPoint.Port}")));
+                await seederManager.AddPeerAsync (new PeerInfo (new Uri ($"ipv4://127.0.0.1:{GetBoundTcpPort (leecher)}")));
             else
-                await leecherManager.AddPeerAsync (new PeerInfo (new Uri ($"ipv4://127.0.0.1:{seeder.PeerListeners[0].LocalEndPoint.Port}")));
+                await leecherManager.AddPeerAsync (new PeerInfo (new Uri ($"ipv4://127.0.0.1:{GetBoundTcpPort (seeder)}")));
             await seederConnected.Task.WithTimeout ();
             await leecherConnected.Task.WithTimeout ();
 
@@ -252,18 +257,18 @@ namespace MonoTorrent.Client
         public async Task EncryptionTiers_NoneMatch ([Values (true, false)] bool addToSeeder)
         {
             int failedCount = 0;
-            var seeder = EngineHelpers.Create (new EngineSettingsBuilder (EngineHelpers.CreateSettings ()) {
+            var seeder = EngineHelpers.Create (EngineHelpers.CreateSettings () with {
                 AllowLocalPeerDiscovery = false,
-                AllowedEncryption = new List<EncryptionType> { EncryptionType.RC4Header, EncryptionType.PlainText },
-                ConnectionRetryDelays = new List<TimeSpan> { TimeSpan.FromDays (1) },
-                ListenEndPoints = new Dictionary<string, IPEndPoint> { { "ipv4", new IPEndPoint (IPAddress.Loopback, 0) } },
-            }.ToSettings ());
-            var leecher = EngineHelpers.Create (new EngineSettingsBuilder (EngineHelpers.CreateSettings ()) {
+                AllowedEncryption = new List<EncryptionType> { EncryptionType.RC4Header, EncryptionType.PlainText }.ToImmutableArray (),
+                ConnectionRetryDelays = new List<TimeSpan> { TimeSpan.FromDays (1) }.ToImmutableArray (),
+                ListenEndPoints = new Dictionary<string, IPEndPoint> { { "ipv4", new IPEndPoint (IPAddress.Loopback, 0) } }.ToImmutableDictionary (),
+            });
+            var leecher = EngineHelpers.Create (EngineHelpers.CreateSettings () with {
                 AllowLocalPeerDiscovery = false,
-                AllowedEncryption = new System.Collections.Generic.List<EncryptionType> { EncryptionType.RC4Full },
-                ConnectionRetryDelays = new List<TimeSpan> { TimeSpan.FromDays (1) },
-                ListenEndPoints = new Dictionary<string, IPEndPoint> { { "ipv4", new IPEndPoint (IPAddress.Loopback, 0) } },
-            }.ToSettings ());
+                AllowedEncryption = new System.Collections.Generic.List<EncryptionType> { EncryptionType.RC4Full }.ToImmutableArray (),
+                ConnectionRetryDelays = new List<TimeSpan> { TimeSpan.FromDays (1) }.ToImmutableArray (),
+                ListenEndPoints = new Dictionary<string, IPEndPoint> { { "ipv4", new IPEndPoint (IPAddress.Loopback, 0) } }.ToImmutableDictionary (),
+            });
 
             var magnetLink = new MagnetLink (new InfoHash (Enumerable.Repeat ((byte) 0, 20).ToArray ()));
             var seederManager = await seeder.AddAsync (magnetLink, "tmp_seeder");
@@ -284,9 +289,9 @@ namespace MonoTorrent.Client
             leecherManager.ConnectionAttemptFailed += handler;
 
             if (addToSeeder)
-                await seederManager.AddPeerAsync (new PeerInfo (new Uri ($"ipv4://127.0.0.1:{leecher.PeerListeners[0].LocalEndPoint.Port}")));
+                await seederManager.AddPeerAsync (new PeerInfo (new Uri ($"ipv4://127.0.0.1:{GetBoundTcpPort (leecher)}")));
             else
-                await leecherManager.AddPeerAsync (new PeerInfo (new Uri ($"ipv4://127.0.0.1:{seeder.PeerListeners[0].LocalEndPoint.Port}")));
+                await leecherManager.AddPeerAsync (new PeerInfo (new Uri ($"ipv4://127.0.0.1:{GetBoundTcpPort (seeder)}")));
             await peerFailedTask.Task.WithTimeout ();
 
             Assert.AreEqual (0, (await seederManager.GetPeersAsync ()).Count);
@@ -302,18 +307,18 @@ namespace MonoTorrent.Client
         public async Task RetryConnection_AfterTimeout ()
         {
             // The first retry should happen immediately, a second retry should take 'forever'.
-            var seeder = EngineHelpers.Create (new EngineSettingsBuilder (EngineHelpers.CreateSettings ()) {
+            var seeder = EngineHelpers.Create (EngineHelpers.CreateSettings () with {
                 AllowLocalPeerDiscovery = false,
-                ConnectionRetryDelays = new List<TimeSpan> { TimeSpan.FromSeconds (1000), TimeSpan.FromSeconds (3000) },
-                AllowedEncryption = new List<EncryptionType> { EncryptionType.RC4Header, EncryptionType.PlainText, EncryptionType.RC4Full },
-                ListenEndPoints = new Dictionary<string, IPEndPoint> { { "ipv4", new IPEndPoint (IPAddress.Loopback, 0) } },
-            }.ToSettings ());
+                ConnectionRetryDelays = new List<TimeSpan> { TimeSpan.FromSeconds (1000), TimeSpan.FromSeconds (3000) }.ToImmutableArray (),
+                AllowedEncryption = new List<EncryptionType> { EncryptionType.RC4Header, EncryptionType.PlainText, EncryptionType.RC4Full }.ToImmutableArray (),
+                ListenEndPoints = new Dictionary<string, IPEndPoint> { { "ipv4", new IPEndPoint (IPAddress.Loopback, 0) } }.ToImmutableDictionary (),
+            });
 
-            var leecher = EngineHelpers.Create (new EngineSettingsBuilder (EngineHelpers.CreateSettings ()) {
+            var leecher = EngineHelpers.Create (EngineHelpers.CreateSettings () with {
                 AllowLocalPeerDiscovery = false,
-                AllowedEncryption = new System.Collections.Generic.List<EncryptionType> { EncryptionType.RC4Full },
-                ListenEndPoints = new Dictionary<string, IPEndPoint> { { "ipv4", new IPEndPoint (IPAddress.Loopback, 0) } },
-            }.ToSettings ());
+                AllowedEncryption = new System.Collections.Generic.List<EncryptionType> { EncryptionType.RC4Full }.ToImmutableArray (),
+                ListenEndPoints = new Dictionary<string, IPEndPoint> { { "ipv4", new IPEndPoint (IPAddress.Loopback, 0) } }.ToImmutableDictionary (),
+            });
 
             var magnetLink = new MagnetLink (new InfoHash (Enumerable.Repeat ((byte) 0, 20).ToArray ()));
             var seederManager = await seeder.AddAsync (magnetLink, "tmp_seeder");
@@ -340,7 +345,7 @@ namespace MonoTorrent.Client
             seederManager.ConnectionAttemptFailed += (o, e) => failedCount++;
             leecherManager.ConnectionAttemptFailed += (o, e) => failedCount++;
 
-            await seederManager.AddPeerAsync (new PeerInfo (new Uri ($"ipv4://127.0.0.1:{leecher.PeerListeners[0].LocalEndPoint.Port}")));
+            await seederManager.AddPeerAsync (new PeerInfo (new Uri ($"ipv4://127.0.0.1:{GetBoundTcpPort (leecher)}")));
 
             var seederPeer = await seederConnected.Task.WithTimeout ();
             var leecherPeer = await leecherConnected.Task.WithTimeout ();

@@ -42,8 +42,14 @@ namespace MonoTorrent
         public BigEndianBigInteger (ReadOnlySpan<byte> span)
             => Value = new BigInteger (span, true, true);
 
+        public int GetByteCount ()
+            => Value.GetByteCount (true);
+
         public byte[] ToByteArray ()
             => Value.ToByteArray (true, true);
+
+        public bool TryWriteBytes (Span<byte> destination, out int bytesWritten)
+            => Value.TryWriteBytes (destination, out bytesWritten, true, true);
 
         public BigEndianBigInteger (BigInteger value)
             => Value = value;
@@ -98,6 +104,9 @@ namespace MonoTorrent
 
         public static bool operator != (BigEndianBigInteger left, BigEndianBigInteger right)
             => left.Value != right.Value;
+
+        public static BigEndianBigInteger operator % (BigEndianBigInteger left, BigEndianBigInteger modulus)
+            => new BigEndianBigInteger (left.Value % modulus.Value);
 
         public int CompareTo (BigEndianBigInteger other)
             => Value.CompareTo (other.Value);

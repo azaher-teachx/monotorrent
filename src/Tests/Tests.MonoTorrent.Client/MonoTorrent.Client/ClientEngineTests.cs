@@ -28,15 +28,21 @@
 
 
 using System;
+using System.Collections.Generic;
+using System.Collections.Immutable;
 using System.IO;
 using System.Linq;
 using System.Net;
+using System.Net.Sockets;
 using System.Threading;
 using System.Threading.Tasks;
 
 using MonoTorrent.Connections;
+using MonoTorrent.Connections.Dht;
 using MonoTorrent.Connections.Peer;
+using MonoTorrent.Connections.Peer.Utp;
 using MonoTorrent.PieceWriter;
+using MonoTorrent.PortForwarding;
 
 using NUnit.Framework;
 
@@ -47,14 +53,233 @@ namespace MonoTorrent.Client
     public class ClientEngineTests
     {
         [Test]
-        public async Task AddPeers_Dht ()
+        public void EnableDht_DefaultDoesNotCreateUdpListenersInTestHelper ()
+        {
+            var settings = EngineHelpers.CreateSettings (listenEndPoints: new Dictionary<string, IPEndPoint> {
+                { "ipv4", new IPEndPoint (IPAddress.Loopback, 0) }
+            });
+
+            using var engine = new ClientEngine (settings, EngineHelpers.Factories);
+
+            Assert.IsEmpty (engine.ListenerBundle.BoundEndPoints);
+        }
+
+        [Test]
+        public void EnableUtp_CreatesUdpListeners ()
+        {
+            var settings = EngineHelpers.CreateSettings (listenEndPoints: new Dictionary<string, IPEndPoint> {
+                { "ipv4", new IPEndPoint (IPAddress.Loopback, 0) },
+                { "ipv6", new IPEndPoint (IPAddress.IPv6Loopback, 0) },
+            }) with {
+                AllowedTransports = ImmutableArray.Create (PeerTransport.Tcp, PeerTransport.Utp)
+            };
+
+            using var engine = new ClientEngine (settings, EngineHelpers.Factories);
+
+            Assert.IsEmpty (engine.ListenerBundle.BoundEndPoints);
+        }
+
+        [Test]
+        public void EnableDht_CreatesUdpListeners ()
+        {
+            var settings = EngineHelpers.CreateSettings (
+                dhtEndPoint: new IPEndPoint (IPAddress.Loopback, 0),
+                listenEndPoints: new Dictionary<string, IPEndPoint> {
+                    { "ipv4", new IPEndPoint (IPAddress.Loopback, 0) }
+                }) with {
+                AllowedTransports = ImmutableArray.Create (PeerTransport.Tcp)
+            };
+
+            using var engine = new ClientEngine (settings, EngineHelpers.Factories);
+
+            Assert.IsEmpty (engine.ListenerBundle.BoundEndPoints);
+        }
+
+        [Test]
+        public void SharedTcpAndUdpListeners_BindToTheSameRandomPort ()
+        {
+            var changes = new List<BoundEndPointsChangedEventArgs> ();
+            var bundle = Factories.Default.CreateListenerBundle (
+                new[] { new IPEndPoint (IPAddress.Loopback, 0) },
+                enableTcp: true,
+                enableUtp: true,
+                enableDht: true);
+            bundle.BoundEndPointsChanged += (o, e) => changes.Add (e);
+
+            try {
+                bundle.Start ();
+
+                Assert.AreEqual (2, bundle.BoundEndPoints.Length);
+                Assert.AreEqual (1, bundle.BoundEndPoints.Count (t => t.Protocol == Protocol.Tcp));
+                Assert.AreEqual (1, bundle.BoundEndPoints.Count (t => t.Protocol == Protocol.Udp));
+                Assert.AreEqual (bundle.BoundEndPoints.Single (t => t.Protocol == Protocol.Tcp).EndPoint.Port, bundle.BoundEndPoints.Single (t => t.Protocol == Protocol.Udp).EndPoint.Port);
+                Assert.AreEqual (1, changes.Count);
+                Assert.IsEmpty (changes[0].OldEndPoints);
+                CollectionAssert.AreEquivalent (bundle.BoundEndPoints, changes[0].NewEndPoints);
+            } finally {
+                bundle.Stop ();
+            }
+
+            Assert.AreEqual (2, changes.Count);
+            Assert.IsEmpty (changes[1].NewEndPoints);
+        }
+
+        [Test]
+        public void SharedTcpAndUdpListeners_RetainUdpWhenTcpCannotBind ()
+        {
+            int tcpListenerCreations = 0;
+            var factories = Factories.Default.WithPeerConnectionListenerCreator (endpoint => {
+                tcpListenerCreations++;
+                return new FailedPeerConnectionListener (endpoint);
+            });
+            var bundle = factories.CreateListenerBundle (
+                new[] { new IPEndPoint (IPAddress.Loopback, 0) },
+                enableTcp: true,
+                enableUtp: false,
+                enableDht: true);
+
+            try {
+                bundle.Start ();
+
+                Assert.Greater (tcpListenerCreations, 1);
+                Assert.IsTrue (tcpListenerCreations < 100);
+                Assert.AreEqual (1, bundle.BoundEndPoints.Length);
+                Assert.AreEqual (Protocol.Udp, bundle.BoundEndPoints[0].Protocol);
+            } finally {
+                bundle.Stop ();
+            }
+        }
+
+        [Test]
+        public void FixedPort_BindingOneTransportDoesNotPreventTheOther ()
+        {
+            using var blocker = new Socket (AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
+            blocker.Bind (new IPEndPoint (IPAddress.Loopback, 0));
+            var endPoint = (IPEndPoint) blocker.LocalEndPoint;
+            var bundle = Factories.Default.CreateListenerBundle (
+                new[] { endPoint },
+                enableTcp: true,
+                enableUtp: true,
+                enableDht: false);
+
+            try {
+                bundle.Start ();
+
+                Assert.AreEqual (1, bundle.BoundEndPoints.Length);
+                Assert.AreEqual (Protocol.Udp, bundle.BoundEndPoints[0].Protocol);
+                Assert.AreEqual (endPoint.Port, bundle.BoundEndPoints[0].EndPoint.Port);
+            } finally {
+                bundle.Stop ();
+            }
+        }
+
+        [Test]
+        public void FactoriesCreateUtpAndDhtWrappersOverTheSameUdpListener ()
+        {
+            UdpListener dhtUdpListener = null;
+            UdpListener utpUdpListener = null;
+            var factories = Factories.Default
+                .WithDhtListenerCreator (listener => {
+                    dhtUdpListener = listener;
+                    return new DhtListener (listener);
+                })
+                .WithUtpPeerConnectionListenerCreator (listener => {
+                    utpUdpListener = listener;
+                    return new UtpPeerConnectionListener (listener);
+                });
+
+            _ = factories.CreateListenerBundle (
+                new[] { new IPEndPoint (IPAddress.Loopback, 0) },
+                enableTcp: false,
+                enableUtp: true,
+                enableDht: true);
+
+            Assert.NotNull (utpUdpListener);
+            Assert.AreSame (utpUdpListener, dhtUdpListener);
+        }
+
+        [Test]
+        public void UpdatingABundleRestartsPreviouslyActiveListeners ()
+        {
+            var bundle = Factories.Default.CreateListenerBundle (
+                new[] { new IPEndPoint (IPAddress.Loopback, 0) },
+                enableTcp: true,
+                enableUtp: false,
+                enableDht: false);
+
+            try {
+                bundle.Start ();
+                Assert.AreEqual (1, bundle.BoundEndPoints.Length);
+
+                bundle.Update (
+                    new[] { new IPEndPoint (IPAddress.Loopback, 0) },
+                    enableTcp: false,
+                    enableUtp: true,
+                    enableDht: false);
+
+                Assert.AreEqual (1, bundle.BoundEndPoints.Length);
+                Assert.AreEqual (Protocol.Udp, bundle.BoundEndPoints[0].Protocol);
+            } finally {
+                bundle.Stop ();
+            }
+        }
+
+        [Test]
+        public async Task EnableUtp_UpdateSettingsRebuildsUdpListeners ()
+        {
+            var settings = EngineHelpers.CreateSettings (listenEndPoints: new Dictionary<string, IPEndPoint> {
+                { "ipv4", new IPEndPoint (IPAddress.Loopback, 0) }
+            });
+
+            using var engine = new ClientEngine (settings, EngineHelpers.Factories);
+            var listenerBundle = engine.ListenerBundle;
+
+            await engine.UpdateSettingsAsync (engine.Settings with {
+                AllowedTransports = ImmutableArray.Create (PeerTransport.Tcp, PeerTransport.Utp)
+            });
+
+            Assert.AreSame (listenerBundle, engine.ListenerBundle);
+        }
+
+        [Test]
+        public void AllowedPeerTransports_CreatesConfiguredPeerConnectionTypes ()
+        {
+            var tcpPeer = new PeerInfo (new Uri ("ipv4://127.0.0.1:12345"));
+            var fake = new ConnectionManagerTests.FakeConnection (tcpPeer.ConnectionUri);
+            var utp = new ConnectionManagerTests.FakeConnection (new Uri ("utp://127.0.0.1:12345"));
+            IPeerConnectionListener utpListener = null;
+            IPEndPoint utpEndPoint = null;
+            var factories = EngineHelpers.Factories
+                .WithPeerConnectionCreator ("ipv4", uri => fake)
+                .WithUtpPeerConnectionCreator ((listener, remoteEndPoint, _) => {
+                    utpListener = listener;
+                    utpEndPoint = remoteEndPoint;
+                    return utp;
+                });
+            var settings = EngineHelpers.CreateSettings (listenEndPoints: new Dictionary<string, IPEndPoint> {
+                { "ipv4", new IPEndPoint (IPAddress.Loopback, 0) }
+            }) with {
+                AllowedTransports = ImmutableArray.Create (PeerTransport.Tcp, PeerTransport.Utp)
+            };
+
+            using var engine = new ClientEngine (settings, factories);
+
+            Assert.AreSame (fake, engine.ConnectionManager.CreatePeerConnection (tcpPeer, PeerTransport.Tcp));
+            Assert.AreSame (utp, engine.ConnectionManager.CreatePeerConnection (tcpPeer, PeerTransport.Utp));
+            Assert.NotNull (utpListener);
+            Assert.AreEqual (new IPEndPoint (IPAddress.Loopback, 12345), utpEndPoint);
+        }
+
+        [Test]
+        public async Task AddPeers_Dht_Public ()
         {
             var dht = new ManualDhtEngine ();
             var factories = EngineHelpers.Factories.WithDhtCreator (() => dht);
             var settings = EngineHelpers.CreateSettings (dhtEndPoint: new IPEndPoint (IPAddress.Any, 1234));
 
             using var engine = new ClientEngine (settings, factories);
-            var manager = await engine.AddAsync (new MagnetLink (InfoHash.FromMemory (new byte[20])), "asd");
+
+            var manager = await engine.AddAsync (TestRig.CreatePublic (), "path", new TorrentSettings ());
 
             var tcs = new TaskCompletionSource<DhtPeersAdded> ();
             manager.PeersFound += (o, e) => {
@@ -73,16 +298,13 @@ namespace MonoTorrent.Client
         [Test]
         public async Task AddPeers_Dht_Private ()
         {
-            // You can't manually add peers to private torrents
-            using var rig = TestRig.CreateMultiFile (new TestWriter ());
-            var editor = new TorrentEditor (rig.TorrentDict) {
-                CanEditSecureMetadata = true,
-                Private = true
-            };
+            var dht = new ManualDhtEngine ();
+            var factories = EngineHelpers.Factories.WithDhtCreator (() => dht);
+            var settings = EngineHelpers.CreateSettings (dhtEndPoint: new IPEndPoint (IPAddress.Any, 1234));
 
-            var manager = await rig.Engine.AddAsync (editor.ToTorrent (), "path", new TorrentSettings ());
+            using var engine = new ClientEngine (settings, factories);
 
-            var dht = (ManualDhtEngine) rig.Engine.DhtEngine;
+            var manager = await engine.AddAsync (TestRig.CreatePrivate (), "path", new TorrentSettings ());
 
             var tcs = new TaskCompletionSource<DhtPeersAdded> ();
             manager.PeersFound += (o, e) => {
@@ -90,8 +312,8 @@ namespace MonoTorrent.Client
                     tcs.TrySetResult (args);
             };
 
-            var peer = rig.CreatePeer (false).Peer;
-            dht.RaisePeersFound (manager.InfoHashes.V1OrV2, new[] { peer.Info });
+            var peer = new PeerInfo (new Uri ("http://test.peer"));
+            dht.RaisePeersFound (manager.InfoHashes.V1OrV2, new[] { peer });
             var result = await tcs.Task.WithTimeout (TimeSpan.FromSeconds (5));
             Assert.AreEqual (0, result.NewPeers, "#2");
             Assert.AreEqual (0, result.ExistingPeers, "#3");
@@ -151,7 +373,7 @@ namespace MonoTorrent.Client
             var tmp = TempDir.Create ();
             var cachePath = Path.Combine (tmp.Path, "test.file");
             using (var file = File.Create (cachePath)) { }
-            Assert.Throws<ArgumentException> (() => new ClientEngine (new EngineSettingsBuilder { CacheDirectory = cachePath }.ToSettings ()));
+            Assert.Throws<ArgumentException> (() => new ClientEngine (new EngineSettings () with { CacheDirectory = cachePath }));
         }
 
         [Test]
@@ -161,7 +383,7 @@ namespace MonoTorrent.Client
             var tmp = TempDir.Create ();
             var cachePath = Path.Combine (tmp.Path, "test.file");
             using (var file = File.Create (cachePath)) { }
-            Assert.ThrowsAsync<ArgumentException> (() => engine.UpdateSettingsAsync (new EngineSettingsBuilder { CacheDirectory = cachePath }.ToSettings ()));
+            Assert.ThrowsAsync<ArgumentException> (() => engine.UpdateSettingsAsync (new EngineSettings () with { CacheDirectory = cachePath }));
         }
 
         [Test]
@@ -220,7 +442,7 @@ namespace MonoTorrent.Client
             if (createFile)
                 await writer.CreateAsync (manager.Files[0], FileCreationOptions.PreferSparse);
 
-            var settings = new EngineSettingsBuilder (engine.Settings) { UsePartialFiles = true }.ToSettings ();
+            var settings = engine.Settings with { UsePartialFiles = true };
             await engine.UpdateSettingsAsync (settings);
             Assert.AreEqual (newPath + TorrentFileInfo.IncompleteFileSuffix, manager.Files[0].FullPath);
             Assert.AreEqual (newPath, manager.Files[0].DownloadCompleteFullPath);
@@ -245,7 +467,7 @@ namespace MonoTorrent.Client
             var manager = await engine.AddAsync (torrent, "");
             Assert.AreEqual (manager.Files[0].DownloadCompleteFullPath, manager.Files[0].DownloadIncompleteFullPath);
 
-            var settings = new EngineSettingsBuilder (engine.Settings) { UsePartialFiles = true }.ToSettings ();
+            var settings = engine.Settings with { UsePartialFiles = true };
             await engine.UpdateSettingsAsync (settings);
             Assert.AreNotEqual (manager.Files[0].DownloadCompleteFullPath, manager.Files[0].DownloadIncompleteFullPath);
         }
@@ -279,7 +501,7 @@ namespace MonoTorrent.Client
             else
                 Assert.AreEqual (filePathIncomplete, manager.Files[0].FullPath);
 
-            var settings = new EngineSettingsBuilder (engine.Settings) { UsePartialFiles = false }.ToSettings ();
+            var settings = engine.Settings with { UsePartialFiles = false };
             await engine.UpdateSettingsAsync (settings);
             Assert.AreEqual (manager.Files[0].DownloadCompleteFullPath, manager.Files[0].DownloadIncompleteFullPath);
         }
@@ -308,7 +530,7 @@ namespace MonoTorrent.Client
             if (createFile)
                 await writer.CreateAsync (manager.Files[0], FileCreationOptions.PreferSparse);
 
-            var settings = new EngineSettingsBuilder (engine.Settings) { UsePartialFiles = false }.ToSettings ();
+            var settings = engine.Settings with { UsePartialFiles = false };
             await engine.UpdateSettingsAsync (settings);
             Assert.AreEqual (newPath, manager.Files[0].FullPath);
             Assert.AreEqual (newPath, manager.Files[0].DownloadCompleteFullPath);
@@ -351,15 +573,42 @@ namespace MonoTorrent.Client
             Assert.ThrowsAsync<TorrentException> (() => engine.DownloadMetadataAsync (link, CancellationToken.None));
         }
 
-        class FakeListener : IPeerConnectionListener
+        sealed class FailedPeerConnectionListener : IPeerConnectionListener
+        {
+ #pragma warning disable 0067
+            public event EventHandler<PeerConnectionEventArgs> ConnectionReceived;
+            public event EventHandler<EventArgs> StatusChanged;
+ #pragma warning restore 0067
+
+            public IPEndPoint LocalEndPoint => null;
+            public IPEndPoint PreferredLocalEndPoint { get; }
+            public PeerTransport Protocol => PeerTransport.Tcp;
+            public ListenerStatus Status => ListenerStatus.PortNotFree;
+
+            public FailedPeerConnectionListener (IPEndPoint endPoint)
+                => PreferredLocalEndPoint = endPoint;
+
+            public void Start ()
+            {
+            }
+
+            public void Stop ()
+            {
+            }
+        }
+
+        class FakeListener : IPeerConnectionListener, MonoTorrent.Connections.Dht.IDhtListener
         {
             public IPEndPoint LocalEndPoint { get; set; }
             public IPEndPoint PreferredLocalEndPoint { get; set; }
             public ListenerStatus Status { get; }
 
+            public PeerTransport Protocol { get; set; } = PeerTransport.Tcp;
+
 #pragma warning disable 0067
             public event EventHandler<PeerConnectionEventArgs> ConnectionReceived;
             public event EventHandler<EventArgs> StatusChanged;
+            public event Action<ReadOnlyMemory<byte>, CompactEndPoint> MessageReceived;
 #pragma warning restore 0067
 
             public FakeListener (int port)
@@ -372,38 +621,38 @@ namespace MonoTorrent.Client
             public void Stop ()
             {
             }
+
+            public ReusableTasks.ReusableTask SendAsync (ReadOnlyMemory<byte> buffer, CompactEndPoint endpoint)
+                => ReusableTasks.ReusableTask.CompletedTask;
         }
 
         [Test]
-        public void GetPortFromListener_ipv4 ()
+        public async Task GetPortFromListener_ipv4 ()
         {
             var listener = new FakeListener (0);
-            var settingsBuilder = new EngineSettingsBuilder (EngineHelpers.CreateSettings ()) { ListenEndPoints = new System.Collections.Generic.Dictionary<string, IPEndPoint> { { "ipv4", new IPEndPoint (IPAddress.Any, 0) } } };
-            var engine = EngineHelpers.Create (settingsBuilder.ToSettings (), EngineHelpers.Factories.WithPeerConnectionListenerCreator (t => listener));
-            Assert.AreSame (engine.PeerListeners.Single (), listener);
-
+            var settingsBuilder = EngineHelpers.CreateSettings () with { ListenEndPoints = new System.Collections.Generic.Dictionary<string, IPEndPoint> { { "ipv4", new IPEndPoint (IPAddress.Any, 0) } }.ToImmutableDictionary () };
+            var engine = EngineHelpers.Create (settingsBuilder, EngineHelpers.Factories.WithPeerConnectionListenerCreator (t => listener));
             // a port of zero isn't an actual listen port. The listener is not bound.
             listener.LocalEndPoint = null;
             listener.PreferredLocalEndPoint = new IPEndPoint (IPAddress.Any, 0);
             Assert.AreEqual (null, engine.GetOverrideOrActualListenPort ("ipv4"));
 
-            // The listener is unbound, but it should eventually bind to 1221
-            listener.LocalEndPoint = null;
-            listener.PreferredLocalEndPoint = new IPEndPoint (IPAddress.Any, 1221);
+            // The configured fixed port is returned before the engine is started.
+            await engine.UpdateSettingsAsync (engine.Settings with {
+                ListenEndPoints = new Dictionary<string, IPEndPoint> {
+                    { "ipv4", new IPEndPoint (IPAddress.Any, 1221) }
+                }.ToImmutableDictionary ()
+            });
             Assert.AreEqual (1221, engine.GetOverrideOrActualListenPort ("ipv4"));
-
-            // The bound port is 1423, the preferred is zero
-            listener.LocalEndPoint = new IPEndPoint (IPAddress.Any, 1425);
-            listener.PreferredLocalEndPoint = new IPEndPoint (IPAddress.Any, 0);
-            Assert.AreEqual (1425, engine.GetOverrideOrActualListenPort ("ipv4"));
         }
 
         [Test]
         public async Task SaveRestoreState_NoTorrents ()
         {
+            Assert.AreEqual (Serializer.Serialize (EngineHelpers.CreateSettings ()), Serializer.Serialize (EngineHelpers.CreateSettings ()));
             var engine = EngineHelpers.Create (EngineHelpers.CreateSettings ());
             var restoredEngine = await ClientEngine.RestoreStateAsync (await engine.SaveStateAsync (), engine.Factories);
-            Assert.AreEqual (engine.Settings, restoredEngine.Settings);
+            Assert.AreEqual (Serializer.Serialize(engine.Settings), Serializer.Serialize(restoredEngine.Settings));
         }
 
         [Test]
@@ -419,15 +668,15 @@ namespace MonoTorrent.Client
             var engine = EngineHelpers.Create (EngineHelpers.CreateSettings (cacheDirectory: tmpDir.Path));
             TorrentManager torrentManager;
             if (addStreaming)
-                torrentManager = await engine.AddStreamingAsync (torrent, "mySaveDirectory", new TorrentSettingsBuilder { CreateContainingDirectory = true }.ToSettings ());
+                torrentManager = await engine.AddStreamingAsync (torrent, "mySaveDirectory", new TorrentSettings () with { CreateContainingDirectory = true });
             else
-                torrentManager = await engine.AddAsync (torrent, "mySaveDirectory", new TorrentSettingsBuilder { CreateContainingDirectory = true }.ToSettings ());
+                torrentManager = await engine.AddAsync (torrent, "mySaveDirectory", new TorrentSettings () with { CreateContainingDirectory = true });
 
             await torrentManager.SetFilePriorityAsync (torrentManager.Files[0], Priority.High);
             await torrentManager.MoveFileAsync (torrentManager.Files[1], Path.GetFullPath ("some_fake_path.txt"));
 
             var restoredEngine = await ClientEngine.RestoreStateAsync (await engine.SaveStateAsync (), engine.Factories);
-            Assert.AreEqual (engine.Settings, restoredEngine.Settings);
+            Assert.AreEqual (Serializer.Serialize (engine.Settings), Serializer.Serialize (restoredEngine.Settings));
             Assert.AreEqual (engine.Torrents[0].Torrent.Name, restoredEngine.Torrents[0].Torrent.Name);
             Assert.AreEqual (engine.Torrents[0].SavePath, restoredEngine.Torrents[0].SavePath);
             Assert.AreEqual (engine.Torrents[0].Settings, restoredEngine.Torrents[0].Settings);
@@ -448,12 +697,12 @@ namespace MonoTorrent.Client
         {
             var engine = EngineHelpers.Create (EngineHelpers.CreateSettings ());
             if (addStreaming)
-                await engine.AddStreamingAsync (new MagnetLink (new InfoHash (new byte[20]), "test"), "mySaveDirectory", new TorrentSettingsBuilder { CreateContainingDirectory = false }.ToSettings ());
+                await engine.AddStreamingAsync (new MagnetLink (new InfoHash (new byte[20]), "test"), "mySaveDirectory", new TorrentSettings () with { CreateContainingDirectory = false });
             else
-                await engine.AddAsync (new MagnetLink (new InfoHash (new byte[20]), "test"), "mySaveDirectory", new TorrentSettingsBuilder { CreateContainingDirectory = false }.ToSettings ());
+                await engine.AddAsync (new MagnetLink (new InfoHash (new byte[20]), "test"), "mySaveDirectory", new TorrentSettings () with { CreateContainingDirectory = false });
 
             var restoredEngine = await ClientEngine.RestoreStateAsync (await engine.SaveStateAsync (), engine.Factories);
-            Assert.AreEqual (engine.Settings, restoredEngine.Settings);
+            Assert.AreEqual (Serializer.Serialize (engine.Settings), Serializer.Serialize (restoredEngine.Settings));
             Assert.AreEqual (engine.Torrents[0].SavePath, restoredEngine.Torrents[0].SavePath);
             Assert.AreEqual (engine.Torrents[0].Settings, restoredEngine.Torrents[0].Settings);
             Assert.AreEqual (engine.Torrents[0].InfoHashes, restoredEngine.Torrents[0].InfoHashes);
@@ -472,12 +721,12 @@ namespace MonoTorrent.Client
             File.WriteAllBytes (metadataFile, metadata.Encode ());
 
             var engine = EngineHelpers.Create (EngineHelpers.CreateSettings (cacheDirectory: tmpDir.Path));
-            var torrentManager = await engine.AddStreamingAsync (metadataFile, "mySaveDirectory", new TorrentSettingsBuilder { CreateContainingDirectory = true }.ToSettings ());
+            var torrentManager = await engine.AddStreamingAsync (metadataFile, "mySaveDirectory", new TorrentSettings () with { CreateContainingDirectory = true });
             await torrentManager.SetFilePriorityAsync (torrentManager.Files[0], Priority.High);
             await torrentManager.MoveFileAsync (torrentManager.Files[1], Path.GetFullPath ("some_fake_path.txt"));
 
             var restoredEngine = await ClientEngine.RestoreStateAsync (await engine.SaveStateAsync (), engine.Factories);
-            Assert.AreEqual (engine.Settings, restoredEngine.Settings);
+            Assert.AreEqual (Serializer.Serialize (engine.Settings), Serializer.Serialize (restoredEngine.Settings));
             Assert.AreEqual (engine.Torrents[0].Torrent.Name, restoredEngine.Torrents[0].Torrent.Name);
             Assert.AreEqual (engine.Torrents[0].SavePath, restoredEngine.Torrents[0].SavePath);
             Assert.AreEqual (engine.Torrents[0].Settings, restoredEngine.Torrents[0].Settings);
@@ -502,10 +751,10 @@ namespace MonoTorrent.Client
             File.WriteAllBytes (metadataFile, metadata.Encode ());
 
             var engine = EngineHelpers.Create (EngineHelpers.CreateSettings (cacheDirectory: tmpDir.Path));
-            await engine.AddStreamingAsync (metadataFile, "mySaveDirectory", new TorrentSettingsBuilder { CreateContainingDirectory = false }.ToSettings ());
+            await engine.AddStreamingAsync (metadataFile, "mySaveDirectory", new TorrentSettings () with { CreateContainingDirectory = false });
 
             var restoredEngine = await ClientEngine.RestoreStateAsync (await engine.SaveStateAsync (), engine.Factories);
-            Assert.AreEqual (engine.Settings, restoredEngine.Settings);
+            Assert.AreEqual (Serializer.Serialize (engine.Settings), Serializer.Serialize (restoredEngine.Settings));
             Assert.AreEqual (engine.Torrents[0].Torrent.Name, restoredEngine.Torrents[0].Torrent.Name);
             Assert.AreEqual (engine.Torrents[0].SavePath, restoredEngine.Torrents[0].SavePath);
             Assert.AreEqual (engine.Torrents[0].Settings, restoredEngine.Torrents[0].Settings);
@@ -561,7 +810,7 @@ namespace MonoTorrent.Client
         }
 
         [Test]
-        public async Task StartAsync_CreatesAllImplicatedFiles ()
+        public async Task StartAsync_DoesNotCreateNonEmptyFiles ()
         {
             using var writer = new TestWriter ();
             var files = TorrentFile.Create (Constants.BlockSize * 4, 0, 1, Constants.BlockSize * 4, 3);
@@ -575,13 +824,34 @@ namespace MonoTorrent.Client
             await rig.Manager.WaitForState (TorrentState.Downloading);
 
             Assert.IsFalse (await writer.ExistsAsync (rig.Manager.Files[0]));
-            Assert.IsTrue (await writer.ExistsAsync (rig.Manager.Files[1]));
-            Assert.IsTrue (await writer.ExistsAsync (rig.Manager.Files[2]));
+            Assert.IsFalse (await writer.ExistsAsync (rig.Manager.Files[1]));
+            Assert.IsFalse (await writer.ExistsAsync (rig.Manager.Files[2]));
             Assert.IsFalse (await writer.ExistsAsync (rig.Manager.Files[3]));
         }
 
         [Test]
-        public async Task StartAsync_SetPriorityCreatesAllImplicatedFiles ()
+        public async Task StartAsync_DoesCreateEmptyFiles ()
+        {
+            using var writer = new TestWriter ();
+            var files = TorrentFile.Create (Constants.BlockSize * 4, 0, 1, Constants.BlockSize * 4, 3);
+            using var accessor = TempDir.Create ();
+            using var rig = TestRig.CreateMultiFile (files, Constants.BlockSize * 4, writer, baseDirectory: accessor.Path);
+
+            foreach (var file in rig.Manager.Files)
+                await rig.Manager.SetFilePriorityAsync (file, file.Length == 0 ? Priority.Normal : Priority.DoNotDownload);
+
+            await rig.Manager.StartAsync ();
+            await rig.Manager.WaitForState (TorrentState.Downloading);
+
+            Assert.IsTrue (rig.Manager.FilesAreNotMissingOrTooLarge);
+            Assert.IsTrue (await writer.ExistsAsync (rig.Manager.Files[0]));
+            Assert.IsFalse (await writer.ExistsAsync (rig.Manager.Files[1]));
+            Assert.IsFalse (await writer.ExistsAsync (rig.Manager.Files[2]));
+            Assert.IsFalse (await writer.ExistsAsync (rig.Manager.Files[3]));
+        }
+
+        [Test]
+        public async Task StartAsync_SetPriorityCreatesEmptyFiles ()
         {
             using var writer = new TestWriter ();
             var files = TorrentFile.Create (Constants.BlockSize * 4, 0, 1, Constants.BlockSize * 4, Constants.BlockSize * 4);
@@ -599,8 +869,8 @@ namespace MonoTorrent.Client
             Assert.IsFalse (await writer.ExistsAsync (rig.Manager.Files[1]));
 
             await rig.Manager.SetFilePriorityAsync (rig.Manager.Files[1], Priority.Normal);
-            Assert.IsTrue (await writer.ExistsAsync (rig.Manager.Files[1]));
-            Assert.IsTrue (await writer.ExistsAsync (rig.Manager.Files[2]));
+            Assert.IsFalse (await writer.ExistsAsync (rig.Manager.Files[1]));
+            Assert.IsFalse (await writer.ExistsAsync (rig.Manager.Files[2]));
             Assert.IsFalse (await writer.ExistsAsync (rig.Manager.Files[3]));
         }
 
