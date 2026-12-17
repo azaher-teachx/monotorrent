@@ -198,6 +198,20 @@ namespace MonoTorrent.Client
         public string HttpStreamingPrefix { get; init; } = "http://127.0.0.1:5555/";
 
         /// <summary>
+        /// When true, streaming sessions that are about to stall (fewer than two urgent pieces buffered,
+        /// or that just seeked) jump to the front of the piece-request scheduling queue. When false,
+        /// plain weighted round-robin is used. Defaults to <see langword="true"/>.
+        /// </summary>
+        public bool EnableDeadlineBoost { get; init; } = true;
+
+        /// <summary>
+        /// When true, the engine applies a one-second enqueue credit across torrents so concurrent
+        /// streams on different torrents share request bandwidth more fairly. Defaults to
+        /// <see langword="false"/>.
+        /// </summary>
+        public bool EnableCrossTorrentStreamFairness { get; init; } = false;
+
+        /// <summary>
         /// The EndPoint the engine should listen on for incoming connections. If <see cref="AllowedTransports"/>
         /// contains <see cref="PeerTransport.Tcp"/> then a TCP socket will be bound to this port. If either <see cref="AllowedTransports"/>
         /// contains <see cref="PeerTransport.Utp"/> or <see cref="EnableDht"/> is true then a UDP socket will be bound to

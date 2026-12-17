@@ -523,10 +523,13 @@ namespace MonoTorrent.Client
                 throw new ArgumentNullException (nameof (requester));
 
             PieceManager.ChangePicker (requester);
-            if (requester is IStreamingPieceRequester streamingRequester)
+            if (requester is IStreamingPieceRequester streamingRequester) {
+                if (requester is IMultiStreamPieceRequester multiStream && Engine != null)
+                    multiStream.EnableDeadlineBoost = Engine.Settings.EnableDeadlineBoost;
                 StreamProvider = new StreamProvider (this, streamingRequester);
-            else
+            } else {
                 StreamProvider = null;
+            }
         }
 
         /// <summary>

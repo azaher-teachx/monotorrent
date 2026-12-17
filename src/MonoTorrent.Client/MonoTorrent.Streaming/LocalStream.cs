@@ -68,18 +68,33 @@ namespace MonoTorrent.Streaming
 
         IStreamingPieceRequester Picker { get; }
 
+        IMultiStreamPieceRequester? MultiStreamPicker { get; }
+
+        internal StreamSessionId SessionId { get; }
+
         public LocalStream (TorrentManager manager, ITorrentManagerFile file, IStreamingPieceRequester picker)
+            : this (manager, file, picker, picker as IMultiStreamPieceRequester, StreamSessionId.None)
+        {
+        }
+
+        public LocalStream (TorrentManager manager, ITorrentManagerFile file, IStreamingPieceRequester picker, IMultiStreamPieceRequester? multiStreamPicker, StreamSessionId sessionId)
         {
             Manager = manager;
             File = file;
             Picker = picker;
+            MultiStreamPicker = multiStreamPicker;
+            SessionId = sessionId;
         }
 
         protected override void Dispose (bool disposing)
         {
+            if (!Disposed) {
+                Disposed = true;
+                if (MultiStreamPicker != null && SessionId != StreamSessionId.None)
+                    MultiStreamPicker.Unregister (SessionId);
+                Manager.StreamProvider?.NotifyStreamDisposed (this);
+            }
             base.Dispose (disposing);
-
-            Disposed = true;
         }
 
         public override void Flush ()
@@ -106,21 +121,14 @@ namespace MonoTorrent.Streaming
             // Take our current position into account when calculating the start/end pieces of the data we're reading.
             var startPiece = Manager.Torrent!.ByteOffsetToPieceIndex (torrentFileStartOffset + Position);
             var endPiece = Position + count == Length ? File.EndPieceIndex : Manager.Torrent!.ByteOffsetToPieceIndex (torrentFileStartOffset + Position + count);
-            while (Manager.State != TorrentState.Stopped && Manager.State != TorrentState.Error) {
-                bool allAvailable = true;
-                for (int i = startPiece; i <= endPiece && allAvailable; i++)
-                    allAvailable &= Manager.Bitfield[i];
 
-                if (allAvailable)
-                    break;
-
-                await Task.Delay (100, cancellationToken).ConfigureAwait (false);
-                ThrowIfDisposed ();
-            }
-
+            await WaitForPiecesAsync (startPiece, endPiece, cancellationToken).ConfigureAwait (false);
+            ThrowIfDisposed ();
             cancellationToken.ThrowIfCancellationRequested ();
 
-            // Flush any pending data.
+            // Flush any pending data for the pieces we are about to read. Streaming reads bypass the
+            // write-only disk cache, so overlapping dirty blocks must still be flushed until a
+            // dirty-block read path exists.
             await Manager.Engine!.DiskManager.FlushAsync (Manager, startPiece, endPiece);
 
             if (!await Manager.Engine.DiskManager.ReadAsync (File, Position, new Memory<byte> (buffer, offset, count)).ConfigureAwait (false))
@@ -128,8 +136,55 @@ namespace MonoTorrent.Streaming
             ThrowIfDisposed ();
 
             position += count;
-            Picker.ReadToPosition (File, position);
+            NotifyReadToPosition (position);
             return count;
+        }
+
+        async Task WaitForPiecesAsync (int startPiece, int endPiece, CancellationToken cancellationToken)
+        {
+            while (Manager.State != TorrentState.Stopped && Manager.State != TorrentState.Error) {
+                if (PiecesAvailable (startPiece, endPiece))
+                    return;
+
+                var tcs = new TaskCompletionSource<bool> (TaskCreationOptions.RunContinuationsAsynchronously);
+                using var registration = cancellationToken.Register (() => tcs.TrySetCanceled (cancellationToken));
+
+                void Handler (object? o, PieceHashedEventArgs e)
+                {
+                    if (e.HashPassed && e.PieceIndex >= startPiece && e.PieceIndex <= endPiece)
+                        tcs.TrySetResult (true);
+                    else if (PiecesAvailable (startPiece, endPiece))
+                        tcs.TrySetResult (true);
+                }
+
+                Manager.PieceHashed += Handler;
+                try {
+                    // Re-check after subscribing to avoid missing a piece that completed
+                    // between the first check and the handler registration.
+                    if (PiecesAvailable (startPiece, endPiece))
+                        return;
+
+                    // Also wake periodically in case pieces became available without a hash event
+                    // (e.g. fast resume already set the bitfield) or the manager stopped.
+                    var delay = Task.Delay (1000, cancellationToken);
+                    var completed = await Task.WhenAny (tcs.Task, delay).ConfigureAwait (false);
+                    if (completed == tcs.Task)
+                        await tcs.Task.ConfigureAwait (false);
+                } finally {
+                    Manager.PieceHashed -= Handler;
+                }
+
+                ThrowIfDisposed ();
+            }
+        }
+
+        bool PiecesAvailable (int startPiece, int endPiece)
+        {
+            for (int i = startPiece; i <= endPiece; i++) {
+                if (!Manager.Bitfield[i])
+                    return false;
+            }
+            return true;
         }
 
         public override long Seek (long offset, SeekOrigin origin)
@@ -156,9 +211,25 @@ namespace MonoTorrent.Streaming
 
             if (newPosition != position) {
                 position = newPosition;
-                Picker.SeekToPosition (File, newPosition);
+                NotifySeekToPosition (newPosition);
             }
             return position;
+        }
+
+        void NotifySeekToPosition (long filePosition)
+        {
+            if (MultiStreamPicker != null && SessionId != StreamSessionId.None)
+                MultiStreamPicker.SeekToPosition (SessionId, File, filePosition);
+            else
+                Picker.SeekToPosition (File, filePosition);
+        }
+
+        void NotifyReadToPosition (long filePosition)
+        {
+            if (MultiStreamPicker != null && SessionId != StreamSessionId.None)
+                MultiStreamPicker.ReadToPosition (SessionId, File, filePosition);
+            else
+                Picker.ReadToPosition (File, filePosition);
         }
 
         public override void SetLength (long value)

@@ -131,7 +131,22 @@ namespace MonoTorrent.PiecePicking
                 }
             }
 
-            Requests.ClearMostRecentRequest (peer);
+            // Preserve the peer's piece cursor when the most recent piece still has outstanding
+            // requests to this peer outside the cancelled range. Resetting it unconditionally
+            // forces the next PickPiece call to abandon an in-progress piece unnecessarily.
+            if (Requests.TryGetMostRecentRequest (peer, out Piece? mostRecent)) {
+                bool stillRequesting = false;
+                if (mostRecent.Index < startIndex || mostRecent.Index > endIndex) {
+                    foreach (ref Block block in mostRecent.Blocks) {
+                        if (!block.Received && block.RequestedOff == peer) {
+                            stillRequesting = true;
+                            break;
+                        }
+                    }
+                }
+                if (!stillRequesting)
+                    Requests.ClearMostRecentRequest (peer);
+            }
             return length - cancellations.Length;
         }
 
@@ -334,11 +349,17 @@ namespace MonoTorrent.PiecePicking
                 return false;
 
             if (Requests.TryGetMostRecentRequest (peer, out Piece? mostRecent)) {
-                foreach (ref Block block in mostRecent.Blocks)
-                    if (!block.Requested && !block.Received) {
-                        segment = block.CreateRequest (peer);
-                        return true;
-                    }
+                // Only continue the peer's current piece when it still falls inside the
+                // caller-requested range. Callers such as StreamingPieceRequester depend on
+                // ranged Continue*Request after a seek; filling an out-of-range "most recent"
+                // piece would ignore the new high-priority window.
+                if (mostRecent.Index >= startIndex && mostRecent.Index <= endIndex) {
+                    foreach (ref Block block in mostRecent.Blocks)
+                        if (!block.Requested && !block.Received) {
+                            segment = block.CreateRequest (peer);
+                            return true;
+                        }
+                }
 
                 if (maxDuplicateRequests == 1 && !allowAbandoned && !allowAny)
                     return false;

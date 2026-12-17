@@ -51,6 +51,7 @@ using MonoTorrent.Dht;
 using MonoTorrent.Logging;
 using MonoTorrent.PieceWriter;
 using MonoTorrent.PortForwarding;
+using MonoTorrent.Streaming;
 
 using ReusableTasks;
 
@@ -255,6 +256,12 @@ namespace MonoTorrent.Client
 
         public EngineSettings Settings { get; private set; }
 
+        /// <summary>
+        /// Shared HTTP listener used by all <see cref="IHttpStream"/> sessions created through
+        /// this engine. One URI is allocated per stream session.
+        /// </summary>
+        internal HttpStreamingServer HttpStreamingServer { get; private set; }
+
         public IList<TorrentManager> Torrents { get; }
 
         internal ReusableSemaphore TrackerAnnounceLimiter { get; }
@@ -314,6 +321,7 @@ namespace MonoTorrent.Client
             Torrents = new ReadOnlyCollection<TorrentManager> (publicTorrents);
 
             DiskManager = new DiskManager (Settings, Factories);
+            HttpStreamingServer = new HttpStreamingServer (Settings.HttpStreamingPrefix);
 
             ConnectionManager = new ConnectionManager (PeerId, Settings, Factories, DiskManager);
             ListenerBundle = CreateListenerBundle (Settings);
@@ -592,6 +600,7 @@ namespace MonoTorrent.Client
                 DhtEngine.Dispose ();
 
                 DiskManager.Dispose ();
+                HttpStreamingServer.Dispose ();
                 LocalPeerDiscovery.Stop ();
             });
         }

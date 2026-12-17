@@ -874,5 +874,55 @@ namespace MonoTorrent.PiecePicking
             CollectionAssert.AreEquivalent (requests[seeders[1]], requests[seeders[2]]);
             Assert.AreEqual (torrentData.TorrentInfo.BlocksPerPiece (0), requests.Values.First ().Count);
         }
+
+        [Test]
+        public void ContinueExistingRequest_RespectsRange ()
+        {
+            // Start a piece at index 0, then ask to continue only within a different range.
+            // The most-recent cursor must not force filling of piece 0 outside that range.
+            var seeder = PeerId.CreateNull (bitfield.Length, true, false, true);
+            var onlyPiece0 = new BitField (bitfield.Length).Set (0, true);
+
+            var first = picker.PickPiece (seeder, onlyPiece0);
+            Assert.IsTrue (first.HasValue);
+            Assert.AreEqual (0, first.Value.PieceIndex);
+
+            Assert.IsFalse (picker.ContinueExistingRequest (seeder, 5, 7, out _),
+                "ContinueExistingRequest should not resume an out-of-range most-recent piece");
+
+            Assert.IsTrue (picker.ContinueExistingRequest (seeder, 0, 0, out PieceSegment continued));
+            Assert.AreEqual (0, continued.PieceIndex);
+        }
+
+        [Test]
+        public void CancelRequests_PreservesCursorOutsideRange ()
+        {
+            var seeder = PeerId.CreateNull (bitfield.Length, true, false, true);
+            var onlyPiece3 = new BitField (bitfield.Length).Set (3, true);
+
+            PieceSegment? req;
+            var requests = new List<PieceSegment> ();
+            while ((req = picker.PickPiece (seeder, onlyPiece3)) != null)
+                requests.Add (req.Value);
+
+            Assert.IsNotEmpty (requests);
+            Assert.IsTrue (requests.All (r => r.PieceIndex == 3));
+
+            // Cancel an unrelated range. The cursor for piece 3 should remain so we can continue it.
+            picker.CancelRequests (seeder, 0, 1, stackalloc PieceSegment[seeder.AmRequestingPiecesCount]);
+
+            // All blocks of piece 3 were already requested; continuing should still see the cursor
+            // associated with piece 3 (no false return solely due to a cleared cursor).
+            // Request a second piece so the peer has unfinished work, cancel elsewhere, then continue.
+            seeder = PeerId.CreateNull (bitfield.Length, true, false, true);
+            var bf = new BitField (bitfield.Length).Set (2, true);
+            var firstBlock = picker.PickPiece (seeder, bf);
+            Assert.IsTrue (firstBlock.HasValue);
+            Assert.AreEqual (2, firstBlock.Value.PieceIndex);
+
+            picker.CancelRequests (seeder, 5, 7, stackalloc PieceSegment[4]);
+            Assert.IsTrue (picker.ContinueExistingRequest (seeder, 2, 2, out PieceSegment next));
+            Assert.AreEqual (2, next.PieceIndex);
+        }
     }
 }

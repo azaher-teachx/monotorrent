@@ -92,6 +92,14 @@ namespace MonoTorrent.Client
                     ? ((BEncodedString) v16).Text
                     : defaults.HttpStreamingPrefix,
 
+                EnableDeadlineBoost = dict.TryGetValue (nameof (EngineSettings.EnableDeadlineBoost), out var v16b)
+                    ? bool.Parse (v16b.ToString ()!)
+                    : defaults.EnableDeadlineBoost,
+
+                EnableCrossTorrentStreamFairness = dict.TryGetValue (nameof (EngineSettings.EnableCrossTorrentStreamFairness), out var v16c)
+                    ? bool.Parse (v16c.ToString ()!)
+                    : defaults.EnableCrossTorrentStreamFairness,
+
                 ListenEndPoints = dict.TryGetValue (nameof (EngineSettings.ListenEndPoints), out var v17)
                     ? ReadEndPointDictionary ((BEncodedDictionary) v17)
                     : defaults.ListenEndPoints,
@@ -175,6 +183,10 @@ namespace MonoTorrent.Client
                     ? (int) ((BEncodedNumber) longValue).Number
                     : defaults.MaximumConnections,
 
+                MaximumConcurrentStreams = dict.TryGetValue (nameof (TorrentSettings.MaximumConcurrentStreams), out longValue)
+                    ? (int) ((BEncodedNumber) longValue).Number
+                    : defaults.MaximumConcurrentStreams,
+
                 MaximumDownloadRate = dict.TryGetValue (nameof (TorrentSettings.MaximumDownloadRate), out longValue)
                     ? (int) ((BEncodedNumber) longValue).Number
                     : defaults.MaximumDownloadRate,
@@ -202,6 +214,7 @@ namespace MonoTorrent.Client
             dict[nameof (s.AllowPeerExchange)] = new BEncodedString (s.AllowPeerExchange.ToString ());
             dict[nameof (s.CreateContainingDirectory)] = new BEncodedString (s.CreateContainingDirectory.ToString ());
             dict[nameof (s.MaximumConnections)] = new BEncodedNumber (s.MaximumConnections);
+            dict[nameof (s.MaximumConcurrentStreams)] = new BEncodedNumber (s.MaximumConcurrentStreams);
             dict[nameof (s.MaximumDownloadRate)] = new BEncodedNumber (s.MaximumDownloadRate);
             dict[nameof (s.MaximumUploadRate)] = new BEncodedNumber (s.MaximumUploadRate);
             dict[nameof (s.RequirePeerIdToMatch)] = new BEncodedString (s.RequirePeerIdToMatch.ToString ());
@@ -232,6 +245,8 @@ namespace MonoTorrent.Client
             dict[nameof (s.FastResumeMode)] = new BEncodedString (s.FastResumeMode.ToString ());
             dict[nameof (s.FileCreationOptions)] = new BEncodedString (s.FileCreationOptions.ToString ());
             dict[nameof (s.HttpStreamingPrefix)] = new BEncodedString (s.HttpStreamingPrefix);
+            dict[nameof (s.EnableDeadlineBoost)] = new BEncodedString (s.EnableDeadlineBoost.ToString ());
+            dict[nameof (s.EnableCrossTorrentStreamFairness)] = new BEncodedString (s.EnableCrossTorrentStreamFairness.ToString ());
             dict[nameof (s.ListenEndPoints)] = WriteEndPointDictionary (s.ListenEndPoints);
             dict[nameof (s.MaximumConnections)] = new BEncodedNumber (s.MaximumConnections);
             dict[nameof (s.MaximumDiskReadRate)] = new BEncodedNumber (s.MaximumDiskReadRate);

@@ -65,6 +65,13 @@ namespace MonoTorrent.Client
         public int MaximumConnections { get; init; } = 85;
 
         /// <summary>
+        /// The maximum number of concurrent <see cref="Streaming.StreamProvider"/> streams that may be
+        /// open for this torrent at once. Defaults to <c>1</c> for compatibility with the historical
+        /// single-stream API. A value of <c>0</c> means unlimited.
+        /// </summary>
+        public int MaximumConcurrentStreams { get; init; } = 1;
+
+        /// <summary>
         /// The maximum download rate, in bytes per second, for this torrent. A value of 0 means unlimited. Defaults to 0.
         /// </summary>
         public int MaximumDownloadRate { get; init; } = 0;
@@ -117,6 +124,7 @@ namespace MonoTorrent.Client
                 MaximumDownloadRate = SettingsValidators.CheckZeroOrPositive (settings.MaximumDownloadRate),
                 MaximumUploadRate = SettingsValidators.CheckZeroOrPositive (settings.MaximumUploadRate),
                 MaximumConnections = SettingsValidators.CheckZeroOrPositive (settings.MaximumConnections),
+                MaximumConcurrentStreams = SettingsValidators.CheckZeroOrPositive (settings.MaximumConcurrentStreams),
                 UploadSlots = SettingsValidators.CheckZeroOrPositive(settings.UploadSlots),
             };
         }

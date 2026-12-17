@@ -28,25 +28,22 @@
 
 
 using System;
-using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Net;
 using System.Threading;
 using System.Threading.Tasks;
 
+using MonoTorrent.Client;
+
 namespace MonoTorrent.Streaming
 {
     class HttpStream : IHttpStream
     {
-        CancellationTokenSource Cancellation { get; }
+        readonly SemaphoreSlim ReadLocker = new SemaphoreSlim (1);
+        readonly CancellationTokenSource Cancellation = new CancellationTokenSource ();
 
-        CancellationTokenSource? CurrentContextCts { get; set; }
-
-        HttpListener Listener { get; }
-
-        SemaphoreSlim ReadLocker { get; }
-
+        ClientEngine Engine { get; }
         Stream Stream { get; }
 
         public string HttpPrefix { get; }
@@ -55,64 +52,38 @@ namespace MonoTorrent.Streaming
 
         public string RelativeUri { get; }
 
-        internal HttpStream (string httpPrefix, Stream stream)
+        internal static HttpStream Create (ClientEngine engine, Stream stream)
         {
-            // Set up a HTTP listener for VLC/UWP to connect to.
-            HttpPrefix = httpPrefix;
+            var httpStream = new HttpStream (engine, stream);
+            engine.HttpStreamingServer.Register (httpStream);
+            return httpStream;
+        }
+
+        HttpStream (ClientEngine engine, Stream stream)
+        {
+            Engine = engine;
+            Stream = stream;
+            HttpPrefix = engine.Settings.HttpStreamingPrefix;
             RelativeUri = $"{Guid.NewGuid ()}/";
             FullUri = $"{HttpPrefix}{RelativeUri}";
 
-            Listener = new HttpListener ();
-            Listener.Prefixes.Add (FullUri);
-
-            Listener.Start ();
-
-            Cancellation = new CancellationTokenSource ();
-            Cancellation.Token.Register (() => Listener.SafeDispose ());
             Cancellation.Token.Register (() => stream.SafeDispose ());
-
-            ReadLocker = new SemaphoreSlim (1);
-            Stream = stream;
-
-            ListenForMediaPlayersAsync (Listener);
         }
 
         public void Dispose ()
         {
+            if (Cancellation.IsCancellationRequested)
+                return;
+
             Cancellation.Cancel ();
+            Engine.HttpStreamingServer.Unregister (this);
         }
 
-        async void ListenForMediaPlayersAsync (HttpListener listener)
+        internal async Task HandleRequestAsync (HttpListenerContext context, CancellationToken token)
         {
-            while (!Cancellation.IsCancellationRequested) {
-                try {
-                    var context = await listener.GetContextAsync ().ConfigureAwait (false);
-                    Debug.WriteLine ("Received HTTP request");
-                    CurrentContextCts?.Cancel ();
-                    CurrentContextCts = new CancellationTokenSource ();
-                    HandleMediaPlayerContext (context, CurrentContextCts.Token);
-                } catch {
-                    // FIXME: Be more discerning
-                }
-            }
-        }
+            using var linked = CancellationTokenSource.CreateLinkedTokenSource (token, Cancellation.Token);
+            linked.Token.ThrowIfCancellationRequested ();
 
-        async void HandleMediaPlayerContext (HttpListenerContext context, CancellationToken token)
-        {
-            try {
-                using (token.Register (() => context.Response.Abort ()))
-                using (context.Response)
-                    await HandleMediaPlayerContextAsync (context, token).ConfigureAwait (false);
-            } catch (Exception ex) {
-                if (token.IsCancellationRequested)
-                    Debug.WriteLine ("HTTP request cancelled by client.");
-                else
-                    Debug.WriteLine ("HTTP request closed ungracefully - {0}", ex.Message);
-            }
-        }
-
-        async Task HandleMediaPlayerContextAsync (HttpListenerContext context, CancellationToken token)
-        {
             long firstByte = 0;
             long lastByte = Stream.Length - 1;
 
@@ -124,23 +95,17 @@ namespace MonoTorrent.Streaming
                     firstByte = long.Parse (parts[0]);
                 } else if (parts.Length == 2) {
                     firstByte = long.Parse (parts[0]);
-                    lastByte = long.Parse (parts[1]); // The range is inclusive, so we should add '1' to this offset so we send the last byte.
+                    lastByte = long.Parse (parts[1]);
                 }
             }
 
-            // Clamp the last byte in case someone's player is over-reading. UWP likes to overread because it's terrible.
             if (lastByte > Stream.Length - 1)
                 lastByte = Stream.Length - 1;
 
-            // Some HTTP magic
             var buffer = new byte[64 * 1024];
             context.Response.SendChunked = true;
             context.Response.AppendHeader ("Content-Range", $"bytes {firstByte}-{lastByte}");
-
-            //--- CORS Policy Declined goes away. A lot of SocketExceptions and MonoTorrent.Tracker Exceptions happen. When reverting to original Pre-release 132 Nupackage. No exceptions thrown.
-            //--- HTML5 Player uses HLS.JS and does something, enables play button. When going to Url obtained from CreateHttpStreamAsync, Download Failed - No File. 
-            //--- NodeJS Express Server CORS enabled is: 127.0.0.1:8888 
-            context.Response.AppendHeader ("Access-Control-Allow-Origin", "*"); //-- should allow CORS from another domain.
+            context.Response.AppendHeader ("Access-Control-Allow-Origin", "*");
             context.Response.AppendHeader ("Access-Control-Allow-Headers", "Content-Type,x-requested-with");
             context.Response.AppendHeader ("Access-Control-Allow-Methods", "GET,POST,PUT,HEAD,DELETE,OPTIONS");
 
@@ -148,15 +113,14 @@ namespace MonoTorrent.Streaming
             context.Response.ContentLength64 = lastByte - firstByte + 1;
             Debug.WriteLine ($"Requested {firstByte} -> {lastByte}. Length: {context.Response.ContentLength64}");
             while (firstByte <= lastByte) {
-                // Read the data and stream it back to the media player.
                 try {
-                    await ReadLocker.WaitAsync ();
-                    token.ThrowIfCancellationRequested ();
+                    await ReadLocker.WaitAsync (linked.Token).ConfigureAwait (false);
+                    linked.Token.ThrowIfCancellationRequested ();
                     if (Stream.Position != firstByte)
                         Stream.Seek (firstByte, SeekOrigin.Begin);
-                    var read = await Stream.ReadAsync (buffer, 0, (int) Math.Min (lastByte - firstByte + 1, buffer.Length), token);
-                    await context.Response.OutputStream.WriteAsync (buffer, 0, read, token);
-                    await context.Response.OutputStream.FlushAsync (token);
+                    var read = await Stream.ReadAsync (buffer, 0, (int) Math.Min (lastByte - firstByte + 1, buffer.Length), linked.Token).ConfigureAwait (false);
+                    await context.Response.OutputStream.WriteAsync (buffer, 0, read, linked.Token).ConfigureAwait (false);
+                    await context.Response.OutputStream.FlushAsync (linked.Token).ConfigureAwait (false);
                     firstByte += read;
                 } finally {
                     ReadLocker.Release ();
